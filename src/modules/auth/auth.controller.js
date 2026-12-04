@@ -143,8 +143,7 @@ const forgotPassword = async (req, res, next) => {
 
         res.status(200).json({
             success: true,
-            message: result.message,
-            ...(result.devOtp && { devOtp: result.devOtp })
+            message: result.message
         });
     } catch (error) {
         next(error);
