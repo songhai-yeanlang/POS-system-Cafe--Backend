@@ -414,9 +414,7 @@ const forgotPassword = async ({ email, ipAddress }) => {
     });
 
     return {
-        message: 'OTP has been sent to your email',
-        // In non-production, provide devOtp for easier testing/debugging
-        ...(env.nodeEnv !== 'production' && { devOtp: otp })
+        message: 'OTP has been sent to your email'
     };
 };
 

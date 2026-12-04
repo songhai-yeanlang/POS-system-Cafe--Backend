@@ -31,7 +31,7 @@ const parseCorsOrigin = (val) => {
 
 module.exports = {
     port: Number(process.env.PORT) || 3000,
-    nodeEnv: process.env.NODE_ENV || 'development',
+    nodeEnv: (process.env.NODE_ENV && process.env.NODE_ENV.trim()) || 'production',
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     corsOrigin: parseCorsOrigin(process.env.CORS_ORIGIN),
     jwt: {
