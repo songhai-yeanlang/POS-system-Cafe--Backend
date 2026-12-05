@@ -52,26 +52,67 @@ const VALID_CLEAR_TARGETS = [
     'AUDIT_LOGS'
 ];
 
-const clearDataTargetFields = {
-    targets: Joi.alternatives().try(
-        Joi.array().items(Joi.string().uppercase().valid(...VALID_CLEAR_TARGETS)).min(1),
-        Joi.string().uppercase().valid(...VALID_CLEAR_TARGETS)
-    ).optional().messages({
-        'any.only': `Target must be one of: ${VALID_CLEAR_TARGETS.join(', ')}`,
-        'array.min': 'At least one target must be specified'
-    }),
-    target: Joi.string().uppercase().valid(...VALID_CLEAR_TARGETS).optional().messages({
-        'any.only': `Target must be one of: ${VALID_CLEAR_TARGETS.join(', ')}`
-    })
-};
+const CLEAR_DATA_CONFIRM_PHRASE = 'CLEAR_DATA';
 
 const clearDataSchema = {
-    body: Joi.object(clearDataTargetFields).optional(),
-    query: Joi.object(clearDataTargetFields).optional()
+    body: Joi.object({
+        targets: Joi.array()
+            .items(
+                Joi.string()
+                    .trim()
+                    .uppercase()
+                    .valid(...VALID_CLEAR_TARGETS)
+                    .messages({
+                        'string.base': 'Each target must be a string',
+                        'string.empty': 'Target cannot be empty',
+                        'any.only': `Target must be one of: ${VALID_CLEAR_TARGETS.join(', ')}`
+                    })
+            )
+            .min(1)
+            .max(VALID_CLEAR_TARGETS.length)
+            .unique()
+            .custom((value, helpers) => {
+                if (value.includes('ALL') && value.length > 1) {
+                    return helpers.error('array.allExclusive');
+                }
+                return value;
+            })
+            .required()
+            .messages({
+                'array.base': 'Targets must be a non-empty array of valid clear targets',
+                'array.min': 'At least one target must be specified',
+                'array.max': `Targets cannot exceed ${VALID_CLEAR_TARGETS.length} items`,
+                'array.unique': 'Duplicate clear targets are not allowed',
+                'array.allExclusive': '"ALL" cannot be combined with other targets',
+                'any.required': 'Targets array is required'
+            }),
+        confirm: Joi.string()
+            .valid(CLEAR_DATA_CONFIRM_PHRASE)
+            .required()
+            .messages({
+                'any.only': `Confirmation must equal "${CLEAR_DATA_CONFIRM_PHRASE}"`,
+                'any.required': `Confirmation phrase "${CLEAR_DATA_CONFIRM_PHRASE}" is required`
+            }),
+        owner_password: Joi.string()
+            .min(1)
+            .max(128)
+            .required()
+            .messages({
+                'string.empty': 'OWNER password is required to clear system data',
+                'string.max': 'OWNER password cannot exceed 128 characters',
+                'any.required': 'OWNER password is required to clear system data'
+            })
+    })
+        .required()
+        .messages({
+            'any.required': 'Request body is required',
+            'object.base': 'Request body must be a JSON object'
+        })
 };
 
 module.exports = {
     updateSettingsSchema,
     clearDataSchema,
-    VALID_CLEAR_TARGETS
+    VALID_CLEAR_TARGETS,
+    CLEAR_DATA_CONFIRM_PHRASE
 };

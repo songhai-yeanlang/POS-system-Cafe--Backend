@@ -1,8 +1,18 @@
 const path = require('path');
 const fs = require('fs');
+const bcrypt = require('bcryptjs');
 const settingModel = require('./setting.model');
+const authModel = require('../auth/auth.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
 const ApiError = require('../../utils/api-error');
+const { VALID_CLEAR_TARGETS, CLEAR_DATA_CONFIRM_PHRASE } = require('./setting.validation');
+const {
+    checkApprovalRateLimit,
+    recordApprovalFailure,
+    clearApprovalFailures
+} = require('../../middlewares/rate-limiter');
+
+const VALID_CLEAR_TARGET_SET = new Set(VALID_CLEAR_TARGETS);
 
 const LOGO_UPLOAD_DIR = path.resolve(__dirname, '../../../uploads/logo');
 const PRODUCTS_UPLOAD_DIR = path.resolve(__dirname, '../../../uploads/products');
@@ -165,16 +175,71 @@ const deleteLogo = async ({ removerId, ipAddress }) => {
     return updatedSettings;
 };
 
-const clearData = async ({ targets, target, userId, ipAddress }) => {
-    let normalizedTargets = ['ALL'];
-
-    if (Array.isArray(targets) && targets.length > 0) {
-        normalizedTargets = targets.map((t) => String(t).trim().toUpperCase());
-    } else if (typeof targets === 'string' && targets.trim()) {
-        normalizedTargets = [targets.trim().toUpperCase()];
-    } else if (typeof target === 'string' && target.trim()) {
-        normalizedTargets = [target.trim().toUpperCase()];
+const clearData = async ({ targets, confirm, ownerPassword, userId, ipAddress } = {}) => {
+    if (!Array.isArray(targets) || targets.length === 0) {
+        throw ApiError.badRequest('At least one valid target must be explicitly specified');
     }
+
+    const rawNormalized = targets.map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : null));
+    if (rawNormalized.some((t) => !t || !VALID_CLEAR_TARGET_SET.has(t))) {
+        throw ApiError.badRequest(
+            `Invalid clear target specified. Allowed targets: ${VALID_CLEAR_TARGETS.join(', ')}`
+        );
+    }
+
+    const normalizedTargets = Array.from(new Set(rawNormalized));
+    if (normalizedTargets.includes('ALL') && normalizedTargets.length > 1) {
+        throw ApiError.badRequest('"ALL" cannot be combined with other targets');
+    }
+
+    if (confirm !== CLEAR_DATA_CONFIRM_PHRASE) {
+        throw ApiError.badRequest(`Confirmation phrase must equal "${CLEAR_DATA_CONFIRM_PHRASE}"`);
+    }
+
+    if (!ownerPassword || typeof ownerPassword !== 'string') {
+        throw ApiError.badRequest('OWNER password is required to clear system data');
+    }
+
+    if (!userId) {
+        throw ApiError.unauthorized('Authentication required to clear system data');
+    }
+
+    const rateLimitKey = `clear-data:${userId}`;
+    checkApprovalRateLimit(rateLimitKey);
+
+    const ownerUser = await authModel.findUserByIdWithPassword(userId);
+    if (
+        !ownerUser ||
+        !ownerUser.is_active ||
+        ownerUser.role !== 'OWNER' ||
+        typeof ownerUser.password_hash !== 'string' ||
+        !ownerUser.password_hash
+    ) {
+        throw ApiError.forbidden('Only an active OWNER account can clear system data');
+    }
+
+    const isPasswordValid = await bcrypt.compare(ownerPassword, ownerUser.password_hash);
+    if (!isPasswordValid) {
+        recordApprovalFailure(rateLimitKey);
+        try {
+            await auditLogsModel.insertAuditLog({
+                userId: ownerUser.id,
+                action: 'CLEAR_SYSTEM_DATA_FAILED',
+                tableName: 'settings',
+                recordId: 1,
+                details: {
+                    targets: normalizedTargets,
+                    reason: 'Invalid OWNER password for clear system data'
+                },
+                ipAddress
+            });
+        } catch (err) {
+            console.error('Failed to write audit log for failed clearData:', err.message);
+        }
+        throw ApiError.forbidden('Invalid OWNER password');
+    }
+
+    clearApprovalFailures(rateLimitKey);
 
     const { clearedTables, removedProductImages } = await settingModel.clearSystemData(normalizedTargets);
 
@@ -188,7 +253,7 @@ const clearData = async ({ targets, target, userId, ipAddress }) => {
     // Record audit log
     try {
         await auditLogsModel.insertAuditLog({
-            userId: userId || null,
+            userId: ownerUser.id,
             action: 'CLEAR_SYSTEM_DATA',
             tableName: 'settings',
             recordId: 1,
