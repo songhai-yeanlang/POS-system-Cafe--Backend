@@ -84,9 +84,11 @@ const deleteLogo = async (req, res, next) => {
 const clearData = async (req, res, next) => {
     try {
         const ipAddress = req.ip || req.socket?.remoteAddress || null;
+        const { targets, confirm, owner_password: ownerPassword } = req.body || {};
         const result = await settingService.clearData({
-            targets: req.body?.targets || req.query?.targets,
-            target: req.body?.target || req.query?.target,
+            targets,
+            confirm,
+            ownerPassword,
             userId: req.user?.id,
             ipAddress
         });

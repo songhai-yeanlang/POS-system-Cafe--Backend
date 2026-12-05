@@ -1,5 +1,8 @@
 const { connection: pool } = require('../../config/db.config');
 const ApiError = require('../../utils/api-error');
+const { VALID_CLEAR_TARGETS } = require('./setting.validation');
+
+const VALID_CLEAR_TARGET_SET = new Set(VALID_CLEAR_TARGETS);
 
 /**
  * Pure SQL: Fetch settings singleton row (id = 1)
@@ -76,8 +79,20 @@ const updateSettingsById = async (id = 1, data = {}, connection = null) => {
 /**
  * Pure SQL: Clear selected data modules safely with FOREIGN_KEY_CHECKS disabled
  */
-const clearSystemData = async (targets = ['ALL']) => {
-    const targetSet = new Set(targets.map((t) => String(t).toUpperCase()));
+const clearSystemData = async (targets) => {
+    if (!Array.isArray(targets) || targets.length === 0) {
+        throw ApiError.badRequest('At least one valid target must be specified to clear system data');
+    }
+
+    const rawNormalized = targets.map((t) => (typeof t === 'string' ? t.trim().toUpperCase() : null));
+    if (rawNormalized.some((t) => !t || !VALID_CLEAR_TARGET_SET.has(t))) {
+        throw ApiError.badRequest('Invalid target specified for clearing system data');
+    }
+
+    const targetSet = new Set(rawNormalized);
+    if (targetSet.has('ALL') && targetSet.size > 1) {
+        throw ApiError.badRequest('"ALL" cannot be combined with other targets');
+    }
     const isAll = targetSet.has('ALL');
 
     const connection = await pool.getConnection();
