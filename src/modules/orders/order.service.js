@@ -489,15 +489,16 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
     let hasSeqLock = false;
 
     try {
-        await connection.beginTransaction();
-        txStarted = true;
-
-        // Acquire advisory lock so concurrent orders on the first order of the day never collide on receipt_no or queue_no
+        // Acquire advisory lock BEFORE starting the transaction so concurrent orders never read uncommitted
+        // receipt_no/queue_no values and waiting/timed-out requests never hold an open transaction.
         const [lockRows] = await connection.query("SELECT GET_LOCK('coffee_pos_order_seq', 5) AS acquired");
         hasSeqLock = Number(lockRows[0]?.acquired) === 1;
         if (!hasSeqLock) {
             throw ApiError.conflict('Server is busy processing another order. Please try again.');
         }
+
+        await connection.beginTransaction();
+        txStarted = true;
 
         receiptNo = await orderModel.generateReceiptNo(connection);
         const datePrefix = receiptNo.substring(0, 13); // e.g. "RCP-YYYYMMDD-"
@@ -534,11 +535,6 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
             note: orderData.note && orderData.note.trim() ? orderData.note.trim() : null
         }, connection);
 
-        if (hasSeqLock) {
-            await connection.query("SELECT RELEASE_LOCK('coffee_pos_order_seq')");
-            hasSeqLock = false;
-        }
-
         for (const item of preparedItems) {
             const orderItemId = await orderModel.insertOrderItem({
                 orderId: createdOrderId,
@@ -574,12 +570,20 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
         }
         throw error;
     } finally {
+        let releaseLockFailed = false;
         if (hasSeqLock) {
             try {
                 await connection.query("SELECT RELEASE_LOCK('coffee_pos_order_seq')");
-            } catch (_) {}
+            } catch (releaseError) {
+                releaseLockFailed = true;
+                console.error('Failed to release createOrder sequence lock:', releaseError.message);
+            }
         }
-        connection.release();
+        if (releaseLockFailed && typeof connection.destroy === 'function') {
+            connection.destroy();
+        } else {
+            connection.release();
+        }
     }
 
     // 6. Audit Log

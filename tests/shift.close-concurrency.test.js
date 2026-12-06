@@ -619,8 +619,8 @@ describe('Critical Finding #6: closeShift transaction + FOR UPDATE lock & serial
                     (err) => err.statusCode === 400 && /shift is no longer open/i.test(err.message)
                 );
                 assert.deepEqual(events, [
-                    'beginTransaction',
                     'GET_LOCK',
+                    'beginTransaction',
                     'generateReceiptNo',
                     'getNextQueueNo',
                     'findShiftForShare:10',
@@ -632,7 +632,7 @@ describe('Critical Finding #6: closeShift transaction + FOR UPDATE lock & serial
             assert.equal(insertOrderMock.mock.callCount(), 0);
             assert.equal(auditMock.mock.callCount(), 0);
 
-            // 2. Happy path obeys strict GET_LOCK -> generateReceiptNo -> getNextQueueNo -> findShiftForShare -> insertOrder
+            // 2. Happy path obeys strict GET_LOCK -> beginTransaction -> generateReceiptNo -> getNextQueueNo -> findShiftForShare -> insertOrder -> insertOrderItem -> commit -> RELEASE_LOCK -> release
             events = [];
             lockedShiftReturn = { id: 10, user_id: 2, status: 'OPEN' };
             await orderService.createOrder({
@@ -641,15 +641,15 @@ describe('Critical Finding #6: closeShift transaction + FOR UPDATE lock & serial
                 ipAddress: '127.0.0.1'
             });
             assert.deepEqual(events, [
-                'beginTransaction',
                 'GET_LOCK',
+                'beginTransaction',
                 'generateReceiptNo',
                 'getNextQueueNo',
                 'findShiftForShare:10',
                 'insertOrder',
-                'RELEASE_LOCK',
                 'insertOrderItem',
                 'commit',
+                'RELEASE_LOCK',
                 'release'
             ]);
 
