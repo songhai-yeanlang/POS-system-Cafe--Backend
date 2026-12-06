@@ -6,6 +6,24 @@ const discountCodeModel = require('../discount-codes/discount-code.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
 const ApiError = require('../../utils/api-error');
 const {
+    MAX_DECIMAL_12_2_USD,
+    toCents,
+    roundUsd,
+    calculatePercentDiscount,
+    calculateNetTotal
+} = require('../../utils/money.util');
+
+const safeCalculatePercentDiscount = (subtotal, percent) => {
+    if (!Number.isFinite(subtotal) || subtotal < 0 || subtotal > MAX_DECIMAL_12_2_USD) {
+        throw ApiError.badRequest('Order subtotal exceeds maximum supported amount');
+    }
+    try {
+        return calculatePercentDiscount(subtotal, percent);
+    } catch {
+        throw ApiError.badRequest('Order subtotal or discount value is out of valid range');
+    }
+};
+const {
     checkApprovalRateLimit,
     recordApprovalFailure,
     clearApprovalFailures
@@ -176,6 +194,9 @@ const prepareOrderItemsAndSubtotal = async (items = []) => {
     }
 
     subtotal = Number(subtotal.toFixed(2));
+    if (!Number.isFinite(subtotal) || subtotal < 0 || subtotal > MAX_DECIMAL_12_2_USD) {
+        throw ApiError.badRequest('Order subtotal exceeds maximum supported amount');
+    }
     return { subtotal, preparedItems };
 };
 
@@ -190,7 +211,22 @@ const calculateAndValidateDiscount = async (
 ) => {
     let discountCodeId = null;
     let discountType = orderData.discount_type || 'NONE';
-    let discountValue = Number(orderData.discount_value) || 0;
+    let rawDiscountValue = 0;
+    if (orderData.discount_value !== undefined) {
+        try {
+            toCents(orderData.discount_value);
+        } catch (err) {
+            if (err instanceof RangeError) {
+                throw ApiError.badRequest('Discount value is out of valid range');
+            }
+            throw ApiError.badRequest('Discount value must be a valid non-negative number');
+        }
+        rawDiscountValue = Number(orderData.discount_value);
+        if (rawDiscountValue < 0) {
+            throw ApiError.badRequest('Discount value must be a valid non-negative number');
+        }
+    }
+    let discountValue = rawDiscountValue;
     let discountAmount = 0;
     let discountApprovedBy = null;
     let discountReason = null;
@@ -244,7 +280,7 @@ const calculateAndValidateDiscount = async (
 
         discountCodeId = codeRecord.id;
         discountType = codeRecord.discount_type;
-        discountValue = Number(codeRecord.discount_value.toFixed(2));
+        discountValue = roundUsd(codeRecord.discount_value);
 
         let promoApproverId = codeRecord.created_by?.name ? codeRecord.created_by.id : null;
         if (promoApproverId) {
@@ -268,7 +304,7 @@ const calculateAndValidateDiscount = async (
             : `${codeRecord.code} - ${codeRecord.name}`;
 
         if (discountType === 'PERCENT') {
-            discountAmount = Number((Math.round(((subtotal * discountValue) / 100) * 100) / 100).toFixed(2));
+            discountAmount = safeCalculatePercentDiscount(subtotal, discountValue);
         } else {
             if (discountValue > subtotal) {
                 throw ApiError.badRequest(
@@ -346,17 +382,28 @@ const calculateAndValidateDiscount = async (
             );
         }
 
+        if (discountType === 'PERCENT' && rawDiscountValue > 100) {
+            throw ApiError.badRequest('Percentage discount cannot exceed 100%');
+        }
+
+        try {
+            discountValue = roundUsd(orderData.discount_value);
+        } catch {
+            throw ApiError.badRequest('Discount value is out of valid range');
+        }
+        if (discountValue > MAX_DECIMAL_12_2_USD) {
+            throw ApiError.badRequest('Discount value is out of valid range');
+        }
+        if (discountValue <= 0) {
+            throw ApiError.badRequest('Discount value must be at least 0.01');
+        }
+
         if (discountType === 'PERCENT') {
-            if (discountValue > 100) {
-                throw ApiError.badRequest('Percentage discount cannot exceed 100%');
-            }
-            discountValue = Number(discountValue.toFixed(2));
-            // Strict MySQL ROUND((subtotal * discount_value) / 100, 2)
-            discountAmount = Number((Math.round(((subtotal * discountValue) / 100) * 100) / 100).toFixed(2));
+            // Strict MySQL DECIMAL(12,2) parity: ROUND((subtotal * discount_value) / 100, 2)
+            discountAmount = safeCalculatePercentDiscount(subtotal, discountValue);
         } else if (discountType === 'FIXED') {
-            discountValue = Number(discountValue.toFixed(2));
             if (discountValue > subtotal) {
-                throw ApiError.badRequest(`Fixed discount ($${discountValue}) cannot exceed order subtotal ($${subtotal})`);
+                throw ApiError.badRequest(`Fixed discount ($${discountValue.toFixed(2)}) cannot exceed order subtotal ($${subtotal.toFixed(2)})`);
             }
             discountAmount = discountValue; // Must strictly equal discount_value in DB
         }
@@ -504,7 +551,7 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
                 order_type: orderType,
                 subtotal,
                 discount_amount: discount.discountAmount,
-                total: Number((subtotal - discount.discountAmount).toFixed(2)),
+                total: calculateNetTotal(subtotal, discount.discountAmount),
                 items_count: preparedItems.length
             },
             ipAddress
@@ -669,7 +716,21 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
         } else {
             const hadExistingPromoCode = Boolean(existingOrder.discount?.code_id);
             const nextDiscountType = orderData.discount_type !== undefined ? orderData.discount_type : existingOrder.discount.type;
-            const nextDiscountValue = orderData.discount_value !== undefined ? Number(orderData.discount_value) : Number(existingOrder.discount.value);
+            const nextDiscountValue = orderData.discount_value !== undefined
+                ? orderData.discount_value
+                : existingOrder.discount.value;
+
+            let isSameDiscountValue = false;
+            if (orderData.discount_value === undefined) {
+                isSameDiscountValue = true;
+            } else {
+                try {
+                    toCents(nextDiscountValue);
+                    isSameDiscountValue = Number(nextDiscountValue) === Number(existingOrder.discount?.value);
+                } catch {
+                    isSameDiscountValue = false;
+                }
+            }
 
             // An existing manual discount can only be revalidated without fresh approval if:
             // 1) The existing order was already a manual discount (!hadExistingPromoCode)
@@ -680,7 +741,7 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
                 !hasNewPromoCode &&
                 existingOrder.discount?.type !== 'NONE' &&
                 nextDiscountType === existingOrder.discount?.type &&
-                nextDiscountValue === Number(existingOrder.discount?.value);
+                isSameDiscountValue;
 
             // Security: Never allow a non-OWNER to spoof discount_approved_by or escalate a promo code into an unapproved manual discount
             const resolvedApprovedBy = user.role === 'OWNER'
@@ -825,7 +886,7 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
                 order_type: orderType,
                 subtotal,
                 discount_amount: discount.discountAmount,
-                total: Number((subtotal - discount.discountAmount).toFixed(2)),
+                total: calculateNetTotal(subtotal, discount.discountAmount),
                 items_updated: Boolean(preparedItems)
             },
             ipAddress
