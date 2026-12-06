@@ -482,14 +482,16 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
 
     // 5. Execute Transaction
     const connection = await pool.getConnection();
-    await connection.beginTransaction();
-
+    let txStarted = false;
     let createdOrderId;
     let receiptNo;
     let queueNo;
     let hasSeqLock = false;
 
     try {
+        await connection.beginTransaction();
+        txStarted = true;
+
         // Acquire advisory lock so concurrent orders on the first order of the day never collide on receipt_no or queue_no
         const [lockRows] = await connection.query("SELECT GET_LOCK('coffee_pos_order_seq', 5) AS acquired");
         hasSeqLock = Number(lockRows[0]?.acquired) === 1;
@@ -500,6 +502,13 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
         receiptNo = await orderModel.generateReceiptNo(connection);
         const datePrefix = receiptNo.substring(0, 13); // e.g. "RCP-YYYYMMDD-"
         queueNo = await orderModel.getNextQueueNo(datePrefix, connection);
+
+        // Lock shift FOR SHARE AFTER orders lock (global order: GET_LOCK -> orders -> shifts -> discount_codes)
+        // so closeShift cannot close the shift mid-order creation without risking lock-order inversion deadlocks
+        const lockedShift = await shiftModel.findShiftForShare(shiftId, connection);
+        if (!lockedShift || lockedShift.status !== 'OPEN') {
+            throw ApiError.badRequest('Your shift is no longer open. Please open a new shift to create orders.');
+        }
 
         if (discount.discountCodeId) {
             const incremented = await discountCodeModel.incrementUsedCount(discount.discountCodeId, connection);
@@ -556,7 +565,13 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
 
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback createOrder transaction:', rollbackError.message);
+            }
+        }
         throw error;
     } finally {
         if (hasSeqLock) {

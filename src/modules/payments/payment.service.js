@@ -675,11 +675,14 @@ const processRefund = async ({ user, refundData, paymentIdParam, ipAddress }) =>
 
     // 5. Execute Transaction
     const connection = await pool.getConnection();
-    await connection.beginTransaction();
-
+    let txStarted = false;
     let createdRefundId;
+    let lockedActiveShift;
 
     try {
+        await connection.beginTransaction();
+        txStarted = true;
+
         // A. Lock Order Row & Verify PAID Status Inside Transaction
         const lockedOrder = await paymentModel.findOrderForPayment(payment.order_id, connection, true);
         if (!lockedOrder) {
@@ -689,11 +692,17 @@ const processRefund = async ({ user, refundData, paymentIdParam, ipAddress }) =>
             throw ApiError.badRequest(`Cannot refund order with status ${lockedOrder.status}. Only PAID orders can be refunded.`);
         }
 
-        // B. Insert Refund Record
+        // B. Lock Cashier Active Shift (FOR SHARE) & Re-verify Still OPEN
+        lockedActiveShift = await shiftModel.findShiftForShare(activeShift.id, connection);
+        if (!lockedActiveShift || lockedActiveShift.status !== 'OPEN') {
+            throw ApiError.badRequest('Your shift is no longer open. Please open a new shift to process a refund.');
+        }
+
+        // C. Insert Refund Record
         createdRefundId = await paymentModel.insertRefund({
             orderId: payment.order_id,
             paymentId: payment.id,
-            shiftId: activeShift.id,
+            shiftId: lockedActiveShift.id,
             approvedBy: approverId,
             method: payment.method,
             currency: payment.currency,
@@ -705,13 +714,13 @@ const processRefund = async ({ user, refundData, paymentIdParam, ipAddress }) =>
             reference
         }, connection);
 
-        // C. Update Order Status to REFUNDED
+        // D. Update Order Status to REFUNDED (strictly verify affectedRows === 1)
         const affectedRows = await paymentModel.updateOrderStatusToRefunded(payment.order_id, connection);
-        if (affectedRows === 0) {
-            throw ApiError.badRequest('Failed to update order status to REFUNDED. Order may have already changed status.');
+        if (affectedRows !== 1) {
+            throw ApiError.conflict('Failed to update order status to REFUNDED. Order may have already changed status.');
         }
 
-        // D. Reverse Recipe Stock Deductions (Stock Movement: RETURN) with Row Locks
+        // E. Reverse Recipe Stock Deductions (Stock Movement: RETURN) with Row Locks
         const saleMovements = await paymentModel.getSaleStockMovementsForOrder(payment.order_id, connection);
         if (saleMovements.length > 0) {
             const refundIngredientIds = saleMovements.map(s => Number(s.ingredient_id));
@@ -739,7 +748,13 @@ const processRefund = async ({ user, refundData, paymentIdParam, ipAddress }) =>
 
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback processRefund transaction:', rollbackError.message);
+            }
+        }
         throw error;
     } finally {
         connection.release();
@@ -756,7 +771,7 @@ const processRefund = async ({ user, refundData, paymentIdParam, ipAddress }) =>
                 order_id: payment.order_id,
                 payment_id: payment.id,
                 receipt_no: payment.receipt_no,
-                shift_id: activeShift.id,
+                shift_id: lockedActiveShift.id,
                 amount: payment.amount,
                 currency: payment.currency,
                 method: payment.method,

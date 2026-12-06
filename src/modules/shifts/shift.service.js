@@ -1,6 +1,29 @@
+const { connection: pool } = require('../../config/db.config');
 const shiftModel = require('./shift.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
 const ApiError = require('../../utils/api-error');
+const { roundUsd } = require('../../utils/money.util');
+
+const MAX_DECIMAL_14_2 = 999999999999.99;
+
+const parseShiftCash = (rawValue, fieldLabel) => {
+    let rounded;
+    try {
+        rounded = roundUsd(rawValue);
+    } catch (err) {
+        if (err instanceof RangeError) {
+            throw ApiError.badRequest(`${fieldLabel} is out of valid range`);
+        }
+        throw ApiError.badRequest(`${fieldLabel} must be a valid non-negative number`);
+    }
+    if (Number(rawValue) < 0) {
+        throw ApiError.badRequest(`${fieldLabel} must be a valid non-negative number`);
+    }
+    if (rounded > MAX_DECIMAL_14_2) {
+        throw ApiError.badRequest(`${fieldLabel} is out of valid range`);
+    }
+    return rounded;
+};
 
 const calculateExpectedDrawer = (shift, rawSummary) => {
     let cashUsdIn = 0;
@@ -216,68 +239,98 @@ const openShift = async ({ userId, opening_cash_usd = 0, opening_cash_khr = 0, n
 };
 
 const closeShift = async ({ shiftId, user, closing_cash_usd, closing_cash_khr, note, ipAddress }) => {
-    // 1. Verify shift exists
-    const shift = await shiftModel.findShiftById(shiftId);
-    if (!shift) {
-        throw ApiError.notFound('Shift not found');
-    }
+    // 1. Validate counted closing cash inputs upfront before acquiring DB connection
+    const closingCashUsd = parseShiftCash(closing_cash_usd, 'Closing cash USD');
+    const closingCashKhr = parseShiftCash(closing_cash_khr, 'Closing cash KHR');
 
-    // 2. Authorization check (only shift owner or OWNER can close)
-    if (user.role !== 'OWNER' && Number(shift.user_id) !== Number(user.id)) {
-        throw ApiError.forbidden('You are not authorized to close this shift');
-    }
+    // 2. Execute entire close workflow atomically under exclusive shift row lock (FOR UPDATE)
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let lockedShift;
+    let expectedCashUsd;
+    let expectedCashKhr;
+    let finalNote;
 
-    // 3. Status check
-    if (shift.status === 'CLOSED') {
-        throw ApiError.badRequest('This shift is already closed');
-    }
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
 
-    // 4. Check for open / unpaid orders
-    const openOrdersCount = await shiftModel.countOpenOrdersByShiftId(shift.id);
-    if (openOrdersCount > 0) {
-        throw ApiError.badRequest(
-            `Cannot close shift: There are still ${openOrdersCount} open/unpaid order(s). Please complete or cancel all open orders before closing the shift.`
-        );
-    }
+        // A. Lock shift row exclusively (serializes against concurrent closeShift & all FOR SHARE shift writers)
+        lockedShift = await shiftModel.findShiftForUpdate(shiftId, connection);
+        if (!lockedShift) {
+            throw ApiError.notFound('Shift not found');
+        }
 
-    // 5. Calculate live summary and expected cash drawer
-    const rawSummary = await shiftModel.calculateShiftSummary(shift.id);
-    const { expectedCashUsd, expectedCashKhr } = calculateExpectedDrawer(shift, rawSummary);
+        // B. Authorization check (only shift owner or OWNER can close)
+        if (user.role !== 'OWNER' && Number(lockedShift.user_id) !== Number(user.id)) {
+            throw ApiError.forbidden('You are not authorized to close this shift');
+        }
 
-    const closingCashUsd = Number(closing_cash_usd);
-    const closingCashKhr = Number(closing_cash_khr);
+        // C. Status check under lock
+        if (lockedShift.status !== 'OPEN') {
+            throw ApiError.badRequest('This shift is already closed');
+        }
 
-    // Combine or preserve notes
-    let finalNote = shift.note || '';
-    if (note && note.trim()) {
-        finalNote = finalNote ? `${finalNote} | Close: ${note.trim()}` : note.trim();
-    }
-    finalNote = finalNote.substring(0, 500) || null;
+        // D. Verify zero open/unpaid orders under lock
+        const openOrdersCount = await shiftModel.countOpenOrdersByShiftId(lockedShift.id, connection);
+        if (openOrdersCount > 0) {
+            throw ApiError.badRequest(
+                `Cannot close shift: There are still ${openOrdersCount} open/unpaid order(s). Please complete or cancel all open orders before closing the shift.`
+            );
+        }
 
-    // 6. Update shift in database
-    const affectedRows = await shiftModel.closeShiftById({
-        shiftId,
-        expectedCashUsd,
-        expectedCashKhr,
-        closingCashUsd,
-        closingCashKhr,
-        note: finalNote
-    });
+        // E. Calculate authoritative shift summary & expected cash drawer inside transaction
+        const rawSummary = await shiftModel.calculateShiftSummary(lockedShift.id, connection);
+        const drawerCalc = calculateExpectedDrawer(lockedShift, rawSummary);
+        expectedCashUsd = drawerCalc.expectedCashUsd;
+        expectedCashKhr = drawerCalc.expectedCashKhr;
 
-    if (affectedRows === 0) {
-        throw ApiError.badRequest('Failed to close shift. Shift might have already been closed.');
+        // Combine or preserve notes
+        finalNote = lockedShift.note || '';
+        if (note && String(note).trim()) {
+            const cleanCloseNote = String(note).trim();
+            finalNote = finalNote ? `${finalNote} | Close: ${cleanCloseNote}` : cleanCloseNote;
+        }
+        finalNote = finalNote.substring(0, 500) || null;
+
+        // F. Close shift atomically and verify affectedRows === 1
+        const affectedRows = await shiftModel.closeShiftById({
+            shiftId: lockedShift.id,
+            expectedCashUsd,
+            expectedCashKhr,
+            closingCashUsd,
+            closingCashKhr,
+            note: finalNote
+        }, connection);
+
+        if (affectedRows !== 1) {
+            throw ApiError.conflict('Failed to close shift. Shift might have already been closed.');
+        }
+
+        await connection.commit();
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback closeShift transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
     const diffUsd = Math.round((closingCashUsd - expectedCashUsd) * 100) / 100;
     const diffKhr = Math.round((closingCashKhr - expectedCashKhr) * 100) / 100;
 
-    // 6. Record audit log
+    // 3. Record audit log
     try {
         await auditLogsModel.insertAuditLog({
             userId: user.id,
             action: 'CLOSE_SHIFT',
             tableName: 'shifts',
-            recordId: shift.id,
+            recordId: lockedShift.id,
             details: {
                 closed_by: user.id,
                 expected_cash_usd: expectedCashUsd,
@@ -294,8 +347,8 @@ const closeShift = async ({ shiftId, user, closing_cash_usd, closing_cash_khr, n
         console.error('Failed to write audit log for closeShift:', err.message);
     }
 
-    // 7. Return complete closed shift details
-    return await getShiftById({ shiftId, user });
+    // 4. Return complete closed shift details
+    return await getShiftById({ shiftId: lockedShift.id, user });
 };
 
 const getAllShifts = async ({ user, queryParams = {} }) => {

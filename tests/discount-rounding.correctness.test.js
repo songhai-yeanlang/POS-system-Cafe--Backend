@@ -70,6 +70,11 @@ const stubOrderCreateDeps = (t, { unitPrice, promoCode = null }) => {
         user_id: 1,
         status: 'OPEN'
     }));
+    t.mock.method(shiftModel, 'findShiftForShare', async () => ({
+        id: 10,
+        user_id: 1,
+        status: 'OPEN'
+    }));
     t.mock.method(orderModel, 'getVariantsDetailsByIds', async () => [
         {
             variant_id: 100,

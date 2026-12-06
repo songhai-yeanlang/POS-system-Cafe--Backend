@@ -66,6 +66,25 @@ const findShiftForShare = async (id, connection = pool) => {
     return rows[0] || null;
 };
 
+const findShiftForUpdate = async (id, connection = pool) => {
+    const [rows] = await connection.query(
+        `SELECT
+            id,
+            user_id,
+            opened_at,
+            CAST(opening_cash_usd AS DOUBLE) AS opening_cash_usd,
+            CAST(opening_cash_khr AS DOUBLE) AS opening_cash_khr,
+            status,
+            note
+         FROM shifts
+         WHERE id = ?
+         LIMIT 1
+         FOR UPDATE`,
+        [id]
+    );
+    return rows[0] || null;
+};
+
 const calculateShiftSummary = async (shiftId, connection = pool) => {
     // 1. Orders summary (paid, open, cancelled)
     const [orderRows] = await connection.query(
@@ -250,7 +269,7 @@ const countAllShifts = async ({ userId, status, startDate, endDate } = {}, conne
 };
 
 const syncClosedShiftExpectedCash = async (shiftId, connection = pool) => {
-    const shift = await findShiftById(shiftId, connection);
+    const shift = await findShiftForUpdate(shiftId, connection);
     if (!shift || shift.status !== 'CLOSED') return false;
 
     const rawSummary = await calculateShiftSummary(shiftId, connection);
@@ -391,6 +410,7 @@ module.exports = {
     findActiveShiftByUserId,
     findShiftById,
     findShiftForShare,
+    findShiftForUpdate,
     calculateShiftSummary,
     countOpenOrdersByShiftId,
     insertShift,

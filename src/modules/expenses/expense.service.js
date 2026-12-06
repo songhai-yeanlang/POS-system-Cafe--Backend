@@ -1,3 +1,4 @@
+const { connection: pool } = require('../../config/db.config');
 const expensesModel = require('./expense.model');
 const shiftModel = require('../shifts/shift.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
@@ -46,6 +47,9 @@ const createExpense = async ({ user, expenseData, ipAddress }) => {
             if (!specifiedShift) {
                 throw ApiError.notFound(`Shift #${expenseData.shift_id} not found`);
             }
+            if (user.role !== 'OWNER' && Number(specifiedShift.user_id) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only record expenses against your own shift');
+            }
             if (specifiedShift.status === 'CLOSED') {
                 throw ApiError.badRequest('Cannot record a CASH expense against a closed shift');
             }
@@ -73,28 +77,65 @@ const createExpense = async ({ user, expenseData, ipAddress }) => {
             if (!specifiedShift) {
                 throw ApiError.notFound(`Shift #${expenseData.shift_id} not found`);
             }
+            if (user.role !== 'OWNER' && Number(specifiedShift.user_id) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only record expenses against your own shift');
+            }
             resolvedShiftId = specifiedShift.id;
         }
     }
 
-    // 2. Fetch Exchange Rate from Settings
-    const settings = await expensesModel.getShopSettings();
-    const exchangeRate = currency === 'USD' ? 1.0 : (Number(settings.exchange_rate) || 4100);
+    // 2. Execute atomically under shift FOR SHARE lock (prevents closeShift race on CASH expenses)
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let createdId;
 
-    // 3. Insert Expense Record
-    const createdId = await expensesModel.insertExpense({
-        shiftId: resolvedShiftId,
-        category: expenseData.category.trim(),
-        description: expenseData.description.trim(),
-        paymentMethod,
-        currency,
-        amount,
-        exchangeRate,
-        createdBy: user.id,
-        incurredAt: normalizeIncurredAt(expenseData.incurred_at)
-    });
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
 
-    // 4. Audit Log
+        if (resolvedShiftId !== null) {
+            const lockedShift = await shiftModel.findShiftForShare(resolvedShiftId, connection);
+            if (!lockedShift) {
+                throw ApiError.notFound(`Shift #${resolvedShiftId} not found`);
+            }
+            if (user.role !== 'OWNER' && Number(lockedShift.user_id) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only record expenses against your own shift');
+            }
+            if (paymentMethod === 'CASH' && lockedShift.status !== 'OPEN') {
+                throw ApiError.badRequest('Cannot record a CASH expense against a closed shift');
+            }
+        }
+
+        const settings = await expensesModel.getShopSettings(connection);
+        const exchangeRate = currency === 'USD' ? 1.0 : (Number(settings?.exchange_rate) || 4100);
+
+        createdId = await expensesModel.insertExpense({
+            shiftId: resolvedShiftId,
+            category: expenseData.category.trim(),
+            description: expenseData.description.trim(),
+            paymentMethod,
+            currency,
+            amount,
+            exchangeRate,
+            createdBy: user.id,
+            incurredAt: normalizeIncurredAt(expenseData.incurred_at)
+        }, connection);
+
+        await connection.commit();
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback createExpense transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
+    }
+
+    // 3. Audit Log
     try {
         await auditLogsModel.insertAuditLog({
             userId: user.id,
@@ -115,7 +156,7 @@ const createExpense = async ({ user, expenseData, ipAddress }) => {
         console.error('Failed to log audit for createExpense:', err.message);
     }
 
-    // 5. Return complete record
+    // 4. Return complete record
     return await expensesModel.findExpenseById(createdId);
 };
 
@@ -190,80 +231,156 @@ const updateExpense = async ({ id, user, updateData, ipAddress }) => {
         throw ApiError.badRequest('Cannot update an expense that has been VOIDED');
     }
 
-    // Authorization: OWNER can update any; STAFF can only update their own if shift is open
-    if (user.role !== 'OWNER') {
-        if (Number(existing.created_by) !== Number(user.id)) {
-            throw ApiError.forbidden('You can only update expenses created by yourself');
+    // Pre-check authorization (re-verified authoritatively under row locks inside transaction)
+    if (user.role !== 'OWNER' && Number(existing.created_by) !== Number(user.id)) {
+        throw ApiError.forbidden('You can only update expenses created by yourself');
+    }
+
+    // Validate pure amount input upfront before acquiring a DB connection
+    let validatedAmount;
+    if (updateData.amount !== undefined) {
+        validatedAmount = Number(updateData.amount);
+        if (!Number.isFinite(validatedAmount) || validatedAmount <= 0) {
+            throw ApiError.badRequest('Amount must be greater than 0');
         }
-        if (existing.shift_id) {
-            const shift = await shiftModel.findShiftById(existing.shift_id);
-            if (shift && shift.status === 'CLOSED') {
+    }
+
+    const expectedInitialShiftId = existing.shift_id !== null && existing.shift_id !== undefined
+        ? Number(existing.shift_id)
+        : null;
+    let targetShiftId = expectedInitialShiftId;
+    let assigningNewShift = false;
+
+    if (targetShiftId === null && updateData.payment_method === 'CASH') {
+        let activeShift = await shiftModel.findActiveShiftByUserId(user.id);
+        if (!activeShift && user.role === 'OWNER') {
+            const openShifts = await shiftModel.findAllShifts({ status: 'OPEN', limit: 1 });
+            if (openShifts && openShifts.length > 0) {
+                activeShift = openShifts[0];
+            }
+        }
+        if (!activeShift) {
+            throw ApiError.badRequest('Changing to CASH requires an active open shift');
+        }
+        targetShiftId = Number(activeShift.id);
+        assigningNewShift = true;
+    }
+
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    const fieldsToUpdate = {};
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Global lock hierarchy: shifts (FOR UPDATE) -> expenses (FOR UPDATE)
+        let lockedShift = null;
+        if (targetShiftId !== null) {
+            lockedShift = await shiftModel.findShiftForUpdate(targetShiftId, connection);
+            if (!lockedShift) {
+                if (assigningNewShift) {
+                    throw ApiError.badRequest('Changing to CASH requires an active open shift');
+                }
+                throw ApiError.notFound(`Shift #${targetShiftId} not found`);
+            }
+        }
+
+        const lockedExpense = await expensesModel.findExpenseForUpdate(id, connection);
+        if (!lockedExpense) {
+            throw ApiError.notFound(`Expense #${id} not found`);
+        }
+        if (lockedExpense.status !== 'ACTIVE') {
+            throw ApiError.badRequest('Cannot update an expense that has been VOIDED');
+        }
+
+        const lockedExpenseShiftId = lockedExpense.shift_id !== null && lockedExpense.shift_id !== undefined
+            ? Number(lockedExpense.shift_id)
+            : null;
+        if (lockedExpenseShiftId !== expectedInitialShiftId) {
+            throw ApiError.conflict('Expense shift assignment changed concurrently. Please retry.');
+        }
+
+        // Authoritative authorization & shift status check under lock
+        if (user.role !== 'OWNER') {
+            if (Number(lockedExpense.created_by) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only update expenses created by yourself');
+            }
+            if (lockedShift && Number(lockedShift.user_id) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only update expenses belonging to your own shift');
+            }
+            if (lockedExpenseShiftId !== null && lockedShift && lockedShift.status === 'CLOSED') {
                 throw ApiError.badRequest('Cannot edit an expense belonging to a closed shift');
             }
         }
-    }
 
-    const fieldsToUpdate = {};
-
-    if (updateData.category !== undefined) {
-        fieldsToUpdate.category = updateData.category.trim();
-    }
-    if (updateData.description !== undefined) {
-        fieldsToUpdate.description = updateData.description.trim();
-    }
-    if (updateData.incurred_at !== undefined) {
-        const normalizedIncurredAt = normalizeIncurredAt(updateData.incurred_at);
-        if (normalizedIncurredAt !== null) {
-            fieldsToUpdate.incurredAt = normalizedIncurredAt;
+        if (updateData.category !== undefined) {
+            fieldsToUpdate.category = updateData.category.trim();
         }
-    }
-
-    const nextPaymentMethod = updateData.payment_method || existing.payment_method;
-    const nextCurrency = updateData.currency || existing.currency;
-
-    if (updateData.payment_method !== undefined) {
-        fieldsToUpdate.paymentMethod = updateData.payment_method;
-        if (nextPaymentMethod === 'CASH') {
-            if (existing.shift_id) {
-                const existingShift = await shiftModel.findShiftById(existing.shift_id);
-                if (existingShift && existingShift.status === 'CLOSED' && existing.payment_method !== 'CASH') {
-                    throw ApiError.badRequest('Cannot change payment method to CASH on an expense belonging to a closed shift');
-                }
-            } else {
-                let activeShift = await shiftModel.findActiveShiftByUserId(user.id);
-                if (!activeShift && user.role === 'OWNER') {
-                    const openShifts = await shiftModel.findAllShifts({ status: 'OPEN', limit: 1 });
-                    if (openShifts && openShifts.length > 0) {
-                        activeShift = openShifts[0];
-                    }
-                }
-                if (!activeShift) {
-                    throw ApiError.badRequest('Changing to CASH requires an active open shift');
-                }
-                fieldsToUpdate.shiftId = activeShift.id;
+        if (updateData.description !== undefined) {
+            fieldsToUpdate.description = updateData.description.trim();
+        }
+        if (updateData.incurred_at !== undefined) {
+            const normalizedIncurredAt = normalizeIncurredAt(updateData.incurred_at);
+            if (normalizedIncurredAt !== null) {
+                fieldsToUpdate.incurredAt = normalizedIncurredAt;
             }
         }
-    }
 
-    if (updateData.amount !== undefined) {
-        const nextAmount = Number(updateData.amount);
-        if (nextAmount <= 0) {
-            throw ApiError.badRequest('Amount must be greater than 0');
+        const nextPaymentMethod = updateData.payment_method || lockedExpense.payment_method;
+        const nextCurrency = updateData.currency || lockedExpense.currency;
+
+        if (updateData.payment_method !== undefined) {
+            fieldsToUpdate.paymentMethod = updateData.payment_method;
+            if (nextPaymentMethod === 'CASH') {
+                if (lockedExpenseShiftId !== null) {
+                    if (lockedShift && lockedShift.status === 'CLOSED' && lockedExpense.payment_method !== 'CASH') {
+                        throw ApiError.badRequest('Cannot change payment method to CASH on an expense belonging to a closed shift');
+                    }
+                } else {
+                    if (!lockedShift || lockedShift.status !== 'OPEN') {
+                        throw ApiError.badRequest('Changing to CASH requires an active open shift');
+                    }
+                    fieldsToUpdate.shiftId = lockedShift.id;
+                }
+            }
         }
-        fieldsToUpdate.amount = nextAmount;
-    }
 
-    if (updateData.currency !== undefined) {
-        fieldsToUpdate.currency = updateData.currency;
-        const settings = await expensesModel.getShopSettings();
-        fieldsToUpdate.exchangeRate = nextCurrency === 'USD' ? 1.0 : (Number(settings.exchange_rate) || 4100);
-    }
+        if (validatedAmount !== undefined) {
+            fieldsToUpdate.amount = validatedAmount;
+        }
 
-    await expensesModel.updateExpenseById(id, fieldsToUpdate);
+        if (updateData.currency !== undefined) {
+            fieldsToUpdate.currency = updateData.currency;
+            const settings = await expensesModel.getShopSettings(connection);
+            fieldsToUpdate.exchangeRate = nextCurrency === 'USD' ? 1.0 : (Number(settings?.exchange_rate) || 4100);
+        }
 
-    // Keep closed shift expected cash drawer synchronized if an OWNER updated a shift-linked expense
-    if (existing.shift_id) {
-        await shiftModel.syncClosedShiftExpectedCash(existing.shift_id);
+        if (Object.keys(fieldsToUpdate).length > 0) {
+            const affectedRows = await expensesModel.updateExpenseById(id, fieldsToUpdate, connection);
+            if (affectedRows !== 1) {
+                throw ApiError.conflict('Failed to update expense. Expense may have been modified or voided concurrently.');
+            }
+        }
+
+        // Synchronize closed shift expected cash atomically inside the same transaction
+        const effectiveShiftId = fieldsToUpdate.shiftId ?? lockedExpenseShiftId;
+        if (effectiveShiftId !== null && lockedShift && lockedShift.status === 'CLOSED') {
+            await shiftModel.syncClosedShiftExpectedCash(effectiveShiftId, connection);
+        }
+
+        await connection.commit();
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback updateExpense transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
     // Audit Log
@@ -293,17 +410,9 @@ const voidExpense = async ({ id, user, voidReason, ipAddress }) => {
         throw ApiError.badRequest(`Expense #${id} is already VOIDED`);
     }
 
-    // Role check: OWNER can void; STAFF can only void their own if shift is open
-    if (user.role !== 'OWNER') {
-        if (Number(existing.created_by) !== Number(user.id)) {
-            throw ApiError.forbidden('You can only void expenses created by yourself. OWNER can void any expense.');
-        }
-        if (existing.shift_id) {
-            const shift = await shiftModel.findShiftById(existing.shift_id);
-            if (shift && shift.status === 'CLOSED') {
-                throw ApiError.badRequest('Cannot void an expense belonging to a closed shift. Please contact an OWNER.');
-            }
-        }
+    // Pre-check authorization (re-verified authoritatively under row locks inside transaction)
+    if (user.role !== 'OWNER' && Number(existing.created_by) !== Number(user.id)) {
+        throw ApiError.forbidden('You can only void expenses created by yourself. OWNER can void any expense.');
     }
 
     const cleanReason = voidReason ? voidReason.trim() : '';
@@ -311,14 +420,79 @@ const voidExpense = async ({ id, user, voidReason, ipAddress }) => {
         throw ApiError.badRequest('Void reason is required and cannot be empty');
     }
 
-    await expensesModel.voidExpenseById({
-        id,
-        voidedBy: user.id,
-        voidReason: cleanReason
-    });
+    const targetShiftId = existing.shift_id !== null && existing.shift_id !== undefined
+        ? Number(existing.shift_id)
+        : null;
 
-    if (existing.shift_id) {
-        await shiftModel.syncClosedShiftExpectedCash(existing.shift_id);
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let lockedExpense;
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Global lock hierarchy: shifts (FOR UPDATE) -> expenses (FOR UPDATE)
+        let lockedShift = null;
+        if (targetShiftId !== null) {
+            lockedShift = await shiftModel.findShiftForUpdate(targetShiftId, connection);
+            if (!lockedShift) {
+                throw ApiError.notFound(`Shift #${targetShiftId} not found`);
+            }
+        }
+
+        lockedExpense = await expensesModel.findExpenseForUpdate(id, connection);
+        if (!lockedExpense) {
+            throw ApiError.notFound(`Expense #${id} not found`);
+        }
+        if (lockedExpense.status === 'VOIDED') {
+            throw ApiError.badRequest(`Expense #${id} is already VOIDED`);
+        }
+
+        const lockedExpenseShiftId = lockedExpense.shift_id !== null && lockedExpense.shift_id !== undefined
+            ? Number(lockedExpense.shift_id)
+            : null;
+        if (lockedExpenseShiftId !== targetShiftId) {
+            throw ApiError.conflict('Expense shift assignment changed concurrently. Please retry.');
+        }
+
+        if (user.role !== 'OWNER') {
+            if (Number(lockedExpense.created_by) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only void expenses created by yourself. OWNER can void any expense.');
+            }
+            if (lockedShift && Number(lockedShift.user_id) !== Number(user.id)) {
+                throw ApiError.forbidden('You can only void expenses belonging to your own shift. OWNER can void any expense.');
+            }
+            if (lockedShift && lockedShift.status === 'CLOSED') {
+                throw ApiError.badRequest('Cannot void an expense belonging to a closed shift. Please contact an OWNER.');
+            }
+        }
+
+        const affectedRows = await expensesModel.voidExpenseById({
+            id,
+            voidedBy: user.id,
+            voidReason: cleanReason
+        }, connection);
+        if (affectedRows !== 1) {
+            throw ApiError.conflict(`Failed to void expense #${id}. Expense may have already been voided.`);
+        }
+
+        if (lockedExpenseShiftId !== null && lockedShift && lockedShift.status === 'CLOSED') {
+            await shiftModel.syncClosedShiftExpectedCash(lockedExpenseShiftId, connection);
+        }
+
+        await connection.commit();
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback voidExpense transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
     // Audit Log
@@ -329,9 +503,9 @@ const voidExpense = async ({ id, user, voidReason, ipAddress }) => {
             tableName: 'expenses',
             recordId: id,
             details: {
-                previous_amount: existing.amount,
-                currency: existing.currency,
-                category: existing.category,
+                previous_amount: lockedExpense.amount,
+                currency: lockedExpense.currency,
+                category: lockedExpense.category,
                 void_reason: cleanReason
             },
             ipAddress
@@ -411,10 +585,60 @@ const deleteExpense = async ({ id, user, ipAddress }) => {
         throw ApiError.notFound(`Expense #${id} not found`);
     }
 
-    await expensesModel.deleteExpenseById(id);
+    const targetShiftId = existing.shift_id !== null && existing.shift_id !== undefined
+        ? Number(existing.shift_id)
+        : null;
 
-    if (existing.shift_id) {
-        await shiftModel.syncClosedShiftExpectedCash(existing.shift_id);
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let lockedExpense;
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Global lock hierarchy: shifts (FOR UPDATE) -> expenses (FOR UPDATE)
+        let lockedShift = null;
+        if (targetShiftId !== null) {
+            lockedShift = await shiftModel.findShiftForUpdate(targetShiftId, connection);
+            if (!lockedShift) {
+                throw ApiError.notFound(`Shift #${targetShiftId} not found`);
+            }
+        }
+
+        lockedExpense = await expensesModel.findExpenseForUpdate(id, connection);
+        if (!lockedExpense) {
+            throw ApiError.notFound(`Expense #${id} not found`);
+        }
+
+        const lockedExpenseShiftId = lockedExpense.shift_id !== null && lockedExpense.shift_id !== undefined
+            ? Number(lockedExpense.shift_id)
+            : null;
+        if (lockedExpenseShiftId !== targetShiftId) {
+            throw ApiError.conflict('Expense shift assignment changed concurrently. Please retry.');
+        }
+
+        const deleted = await expensesModel.deleteExpenseById(id, connection);
+        if (!deleted) {
+            throw ApiError.conflict(`Failed to delete expense #${id}. Expense may have already been deleted.`);
+        }
+
+        if (lockedExpenseShiftId !== null && lockedShift && lockedShift.status === 'CLOSED') {
+            await shiftModel.syncClosedShiftExpectedCash(lockedExpenseShiftId, connection);
+        }
+
+        await connection.commit();
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteExpense transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
     try {
@@ -424,10 +648,10 @@ const deleteExpense = async ({ id, user, ipAddress }) => {
             tableName: 'expenses',
             recordId: id,
             details: {
-                category: existing.category,
-                description: existing.description,
-                amount: existing.amount,
-                currency: existing.currency
+                category: lockedExpense.category,
+                description: lockedExpense.description,
+                amount: lockedExpense.amount,
+                currency: lockedExpense.currency
             },
             ipAddress
         });
