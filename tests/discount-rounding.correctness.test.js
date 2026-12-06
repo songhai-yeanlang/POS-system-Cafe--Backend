@@ -1047,6 +1047,23 @@ describe('Critical Finding #3: Exact DECIMAL(12,2) percentage discount rounding 
                     reason: 'VIP guest'
                 }
             }));
+            t.mock.method(orderModel, 'findOrderForUpdate', async () => ({
+                id: 601,
+                receipt_no: 'RCP-20261206-0002',
+                cashier_id: 1,
+                shift_id: 10,
+                order_type: 'TAKEAWAY',
+                table_no: null,
+                status: 'OPEN',
+                subtotal: 4.00,
+                discount_code_id: null,
+                discount_type: 'PERCENT',
+                discount_value: 15,
+                discount_amount: 0.60,
+                discount_approved_by: 1,
+                discount_reason: 'VIP guest',
+                note: null
+            }));
             t.mock.method(shiftModel, 'findShiftById', async () => ({
                 id: 10,
                 status: 'OPEN'

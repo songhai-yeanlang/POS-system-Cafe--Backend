@@ -54,6 +54,18 @@ const findShiftById = async (id, connection = pool) => {
     return rows[0] || null;
 };
 
+const findShiftForShare = async (id, connection = pool) => {
+    const [rows] = await connection.query(
+        `SELECT id, user_id, status
+         FROM shifts
+         WHERE id = ?
+         LIMIT 1
+         FOR SHARE`,
+        [id]
+    );
+    return rows[0] || null;
+};
+
 const calculateShiftSummary = async (shiftId, connection = pool) => {
     // 1. Orders summary (paid, open, cancelled)
     const [orderRows] = await connection.query(
@@ -378,6 +390,7 @@ const deleteShiftById = async (shiftId) => {
 module.exports = {
     findActiveShiftByUserId,
     findShiftById,
+    findShiftForShare,
     calculateShiftSummary,
     countOpenOrdersByShiftId,
     insertShift,

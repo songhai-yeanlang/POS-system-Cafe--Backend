@@ -12,6 +12,11 @@ const {
     calculatePercentDiscount,
     calculateNetTotal
 } = require('../../utils/money.util');
+const {
+    checkApprovalRateLimit,
+    recordApprovalFailure,
+    clearApprovalFailures
+} = require('../../middlewares/rate-limiter');
 
 const safeCalculatePercentDiscount = (subtotal, percent) => {
     if (!Number.isFinite(subtotal) || subtotal < 0 || subtotal > MAX_DECIMAL_12_2_USD) {
@@ -23,11 +28,36 @@ const safeCalculatePercentDiscount = (subtotal, percent) => {
         throw ApiError.badRequest('Order subtotal or discount value is out of valid range');
     }
 };
-const {
-    checkApprovalRateLimit,
-    recordApprovalFailure,
-    clearApprovalFailures
-} = require('../../middlewares/rate-limiter');
+
+const hasOrderSnapshotChanged = (existingOrder, lockedOrder) => {
+    const lockedCodeId = lockedOrder.discount_code_id ? Number(lockedOrder.discount_code_id) : null;
+    const preReadCodeId = existingOrder.discount?.code_id ? Number(existingOrder.discount.code_id) : null;
+    const lockedApprovedBy = lockedOrder.discount_approved_by ? Number(lockedOrder.discount_approved_by) : null;
+    const preReadApprovedBy = existingOrder.discount?.approved_by?.id ? Number(existingOrder.discount.approved_by.id) : null;
+
+    const lockedUpdatedAt = lockedOrder.updated_at ? new Date(lockedOrder.updated_at).getTime() : null;
+    const preReadUpdatedAt = existingOrder.updated_at ? new Date(existingOrder.updated_at).getTime() : null;
+    const updatedAtChanged =
+        lockedUpdatedAt !== null &&
+        preReadUpdatedAt !== null &&
+        !Number.isNaN(lockedUpdatedAt) &&
+        !Number.isNaN(preReadUpdatedAt) &&
+        lockedUpdatedAt !== preReadUpdatedAt;
+
+    return (
+        Number(lockedOrder.subtotal) !== Number(existingOrder.subtotal) ||
+        lockedCodeId !== preReadCodeId ||
+        lockedOrder.discount_type !== (existingOrder.discount?.type ?? 'NONE') ||
+        Number(lockedOrder.discount_value) !== Number(existingOrder.discount?.value ?? 0) ||
+        Number(lockedOrder.discount_amount) !== Number(existingOrder.discount?.amount ?? 0) ||
+        lockedApprovedBy !== preReadApprovedBy ||
+        (lockedOrder.discount_reason ?? null) !== (existingOrder.discount?.reason ?? null) ||
+        lockedOrder.order_type !== existingOrder.order_type ||
+        (lockedOrder.table_no ?? null) !== (existingOrder.table_no ?? null) ||
+        (lockedOrder.note ?? null) !== (existingOrder.note ?? null) ||
+        updatedAtChanged
+    );
+};
 
 /**
  * Helper to validate all items/addons and calculate subtotal
@@ -666,7 +696,7 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
 
     // 3. Verify Shift is still OPEN
     const orderShift = await shiftModel.findShiftById(existingOrder.shift_id);
-    if (orderShift && orderShift.status === 'CLOSED') {
+    if (!orderShift || orderShift.status !== 'OPEN') {
         throw ApiError.badRequest('Cannot update order belonging to a closed shift');
     }
 
@@ -801,26 +831,72 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
         ? (orderData.note && orderData.note.trim() ? orderData.note.trim() : null) 
         : existingOrder.note;
 
-    // 7. Execute Transaction (delete old items only if new items provided, update order)
+    // 7. Execute Transaction under exclusive row lock (FOR UPDATE)
     const connection = await pool.getConnection();
-    await connection.beginTransaction();
+    let txStarted = false;
 
     try {
-        const prevCodeId = existingOrder.discount?.code_id ? Number(existingOrder.discount.code_id) : null;
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // 7A. Lock order row exclusively and re-verify invariants under lock
+        const lockedOrder = await orderModel.findOrderForUpdate(orderId, connection);
+        if (!lockedOrder) {
+            throw ApiError.notFound('Order not found');
+        }
+        if (lockedOrder.status !== 'OPEN') {
+            throw ApiError.badRequest(
+                `Cannot update order: order status is currently ${lockedOrder.status}. Only OPEN orders can be updated.`
+            );
+        }
+        if (user.role !== 'OWNER' && Number(lockedOrder.cashier_id) !== Number(user.id)) {
+            throw ApiError.forbidden(
+                'You are not authorized to update this order. Only the staff who created it or an OWNER can update it.'
+            );
+        }
+
+        const lockedShift = await shiftModel.findShiftById(lockedOrder.shift_id, connection);
+        if (!lockedShift || lockedShift.status !== 'OPEN') {
+            throw ApiError.badRequest('Cannot update order belonging to a closed shift');
+        }
+
+        if (hasOrderSnapshotChanged(existingOrder, lockedOrder)) {
+            throw ApiError.conflict(
+                'Order was modified concurrently by another request. Please refresh and try again.'
+            );
+        }
+
+        // 7B. Update discount code usage in ascending ID order to avoid deadlocks
+        const prevCodeId = lockedOrder.discount_code_id ? Number(lockedOrder.discount_code_id) : null;
         const nextCodeId = discount.discountCodeId ? Number(discount.discountCodeId) : null;
 
         if (prevCodeId !== nextCodeId) {
-            if (prevCodeId) {
+            const applyDecrement = async () => {
                 await discountCodeModel.decrementUsedCount(prevCodeId, connection);
-            }
-            if (nextCodeId) {
+            };
+            const applyIncrement = async () => {
                 const incremented = await discountCodeModel.incrementUsedCount(nextCodeId, connection);
                 if (!incremented) {
                     throw ApiError.badRequest('Discount code is no longer valid or has reached its maximum usage limit');
                 }
+            };
+
+            if (prevCodeId && nextCodeId) {
+                if (prevCodeId < nextCodeId) {
+                    await applyDecrement();
+                    await applyIncrement();
+                } else {
+                    await applyIncrement();
+                    await applyDecrement();
+                }
+            } else if (prevCodeId) {
+                await applyDecrement();
+            } else if (nextCodeId) {
+                await applyIncrement();
             }
         }
 
+        // 7C. Replace order items (only after row lock & invariants verified)
         if (preparedItems) {
             // Delete existing items (cascades to order_item_addons)
             await orderModel.deleteOrderItemsByOrderId(orderId, connection);
@@ -851,8 +927,8 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
             }
         }
 
-        // Update order record
-        await orderModel.updateOrderById({
+        // 7D. Update order record and strictly verify affectedRows
+        const affectedRows = await orderModel.updateOrderById({
             orderId,
             orderType,
             tableNo,
@@ -866,9 +942,21 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
             note
         }, connection);
 
+        if (affectedRows !== 1) {
+            throw ApiError.conflict(
+                'Order could not be updated because its status changed concurrently. Please refresh and try again.'
+            );
+        }
+
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback updateOrder transaction:', rollbackError.message);
+            }
+        }
         throw error;
     } finally {
         connection.release();

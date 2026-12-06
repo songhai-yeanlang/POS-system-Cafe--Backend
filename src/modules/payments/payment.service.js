@@ -5,11 +5,164 @@ const paymentModel = require('./payment.model');
 const shiftModel = require('../shifts/shift.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
 const ApiError = require('../../utils/api-error');
+const { roundUsd, calculateNetTotal } = require('../../utils/money.util');
 const {
     checkApprovalRateLimit,
     recordApprovalFailure,
     clearApprovalFailures
 } = require('../../middlewares/rate-limiter');
+
+// Maximum positive amount representable in MySQL payments DECIMAL(14,2) columns
+const MAX_DECIMAL_14_2 = 999999999999.99;
+const VALID_PAYMENT_METHODS = new Set(['CASH', 'BANK_TRANSFER', 'KHQR']);
+const VALID_CURRENCIES = new Set(['USD', 'KHR']);
+
+const parsePaymentDecimal = (rawValue, fieldLabel) => {
+    let rounded;
+    try {
+        rounded = roundUsd(rawValue);
+    } catch (err) {
+        if (err instanceof RangeError) {
+            throw ApiError.badRequest(`${fieldLabel} is out of valid range`);
+        }
+        throw ApiError.badRequest(`${fieldLabel} must be a valid non-negative number`);
+    }
+    const num = Number(rawValue);
+    if (num < 0) {
+        throw ApiError.badRequest(`${fieldLabel} must be a valid non-negative number`);
+    }
+    if (rounded > MAX_DECIMAL_14_2) {
+        throw ApiError.badRequest(`${fieldLabel} is out of valid range`);
+    }
+    return rounded;
+};
+
+const resolveExistingIdempotentPayment = async (existingPayment, requestedOrderId) => {
+    if (Number(existingPayment.order_id) !== Number(requestedOrderId)) {
+        throw ApiError.conflict('Idempotency key has already been used for a different order');
+    }
+    return await paymentModel.findPaymentById(existingPayment.id);
+};
+
+const calculatePaymentAmounts = ({ lockedOrder, paymentData, currency, method, settings }) => {
+    const exchangeRate =
+        settings?.exchange_rate === null || settings?.exchange_rate === undefined
+            ? 4100
+            : Number(settings.exchange_rate);
+    if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
+        throw ApiError.badRequest('Invalid shop exchange rate configuration');
+    }
+
+    const orderSubtotalUsd = Number(lockedOrder.subtotal);
+    const orderTotalUsd = Number(lockedOrder.total);
+    if (
+        !Number.isFinite(orderSubtotalUsd) ||
+        !Number.isFinite(orderTotalUsd) ||
+        orderSubtotalUsd <= 0 ||
+        orderTotalUsd < 0
+    ) {
+        throw ApiError.badRequest('Order subtotal must be greater than 0 and total cannot be negative');
+    }
+
+    const normalizedTotalUsd = parsePaymentDecimal(orderTotalUsd, 'Order total');
+    let pExchangeRate = 1.0;
+    let amount = normalizedTotalUsd;
+    const amountUsd = normalizedTotalUsd;
+
+    if (currency === 'KHR') {
+        pExchangeRate = exchangeRate;
+        amount = Math.round(normalizedTotalUsd * exchangeRate);
+    }
+
+    if (!Number.isFinite(amount) || amount > MAX_DECIMAL_14_2) {
+        throw ApiError.badRequest('Payment amount is out of valid range');
+    }
+
+    let receivedAmount = 0;
+    let changeUsd = 0;
+    let changeKhr = 0;
+
+    const hasReceivedAmount =
+        paymentData.received_amount !== undefined && paymentData.received_amount !== null;
+
+    if (method === 'BANK_TRANSFER' || method === 'KHQR') {
+        // Manual Bank Transfer / KHQR: cashier types received amount or defaults to bill total
+        receivedAmount = hasReceivedAmount
+            ? parsePaymentDecimal(paymentData.received_amount, 'Received amount')
+            : amount;
+
+        if (receivedAmount !== amount) {
+            throw ApiError.badRequest(
+                `For ${method}, the received amount (${receivedAmount} ${currency}) must equal the order total (${amount} ${currency})`
+            );
+        }
+        changeUsd = 0;
+        changeKhr = 0;
+    } else {
+        // CASH payment
+        if (!hasReceivedAmount && amount > 0) {
+            throw ApiError.badRequest('Received amount is required for CASH payment');
+        }
+        receivedAmount = hasReceivedAmount
+            ? parsePaymentDecimal(paymentData.received_amount, 'Received amount')
+            : 0;
+        if (receivedAmount < amount) {
+            throw ApiError.badRequest(
+                `Received cash amount (${receivedAmount} ${currency}) is less than required order bill (${amount} ${currency})`
+            );
+        }
+
+        const targetChangeCurrency = paymentData.change_currency ?? currency;
+        const hasExplicitChangeUsd =
+            paymentData.change_usd !== undefined && paymentData.change_usd !== null;
+        const hasExplicitChangeKhr =
+            paymentData.change_khr !== undefined && paymentData.change_khr !== null;
+
+        if (hasExplicitChangeUsd || hasExplicitChangeKhr) {
+            changeUsd = hasExplicitChangeUsd
+                ? parsePaymentDecimal(paymentData.change_usd, 'Change USD')
+                : 0;
+            changeKhr = hasExplicitChangeKhr
+                ? parsePaymentDecimal(paymentData.change_khr, 'Change KHR')
+                : 0;
+        } else if (currency === 'USD' && targetChangeCurrency === 'KHR') {
+            changeUsd = 0;
+            changeKhr = Math.round(calculateNetTotal(receivedAmount, amount) * exchangeRate);
+        } else if (currency === 'KHR' && targetChangeCurrency === 'USD') {
+            changeUsd = parsePaymentDecimal((receivedAmount - amount) / exchangeRate, 'Change USD');
+            changeKhr = 0;
+        } else if (currency === 'KHR') {
+            changeUsd = 0;
+            changeKhr = Math.round(receivedAmount - amount);
+        } else {
+            changeUsd = calculateNetTotal(receivedAmount, amount);
+            changeKhr = 0;
+        }
+
+        if (!Number.isFinite(changeUsd) || !Number.isFinite(changeKhr) || changeUsd > MAX_DECIMAL_14_2 || changeKhr > MAX_DECIMAL_14_2) {
+            throw ApiError.badRequest('Change amount is out of valid range');
+        }
+
+        // Verify cash balance against DB constraint chk_payments_cash:
+        // ABS(((received_amount - amount) / exchange_rate) - (change_usd + (change_khr / khr_per_usd))) <= 0.05
+        const cashBalanceDiff = ((receivedAmount - amount) / pExchangeRate) - (changeUsd + (changeKhr / exchangeRate));
+        if (!Number.isFinite(cashBalanceDiff) || Math.abs(cashBalanceDiff) > 0.05) {
+            throw ApiError.badRequest(
+                `Change amounts (USD: $${changeUsd}, KHR: ${changeKhr}៛) do not balance with received amount (${receivedAmount} ${currency}) for bill total (${amount} ${currency})`
+            );
+        }
+    }
+
+    return {
+        exchangeRate,
+        pExchangeRate,
+        amount,
+        amountUsd,
+        receivedAmount,
+        changeUsd,
+        changeKhr
+    };
+};
 
 const buildStockMovementKey = (baseKey, suffix) => {
     const combined = `${baseKey}-${suffix}`;
@@ -23,158 +176,116 @@ const buildStockMovementKey = (baseKey, suffix) => {
 };
 
 const processPayment = async ({ user, paymentData, ipAddress }) => {
-    // 1. Verify Cashier Active Shift
+    // 1. Validate payment method and currencies upfront (before acquiring DB resources)
+    const currency = paymentData.currency ?? 'USD';
+    const method = paymentData.method;
+    if (!VALID_PAYMENT_METHODS.has(method)) {
+        throw ApiError.badRequest('Payment method must be CASH, BANK_TRANSFER, or KHQR');
+    }
+    if (!VALID_CURRENCIES.has(currency)) {
+        throw ApiError.badRequest('Currency must be either USD or KHR');
+    }
+    if (
+        paymentData.change_currency !== undefined &&
+        paymentData.change_currency !== null &&
+        !VALID_CURRENCIES.has(paymentData.change_currency)
+    ) {
+        throw ApiError.badRequest('Change currency must be either USD or KHR');
+    }
+
+    // 2. Verify Cashier Active Shift (fast pre-check; re-verified inside transaction below)
     const activeShift = await shiftModel.findActiveShiftByUserId(user.id);
     if (!activeShift) {
         throw ApiError.badRequest('You must have an active open shift to process payments. Please open a shift first.');
     }
 
-    // 2. Check Idempotency Key
-    const idempotencyKey = paymentData.idempotency_key && paymentData.idempotency_key.trim()
-        ? paymentData.idempotency_key.trim()
+    // 3. Check Client-Supplied Idempotency Key (reject reuse across different orders)
+    const hasClientIdempotencyKey = Boolean(
+        paymentData.idempotency_key && String(paymentData.idempotency_key).trim()
+    );
+    const idempotencyKey = hasClientIdempotencyKey
+        ? String(paymentData.idempotency_key).trim()
         : crypto.randomUUID();
 
-    const existingPayment = await paymentModel.findPaymentByIdempotencyKey(idempotencyKey);
-    if (existingPayment) {
-        return await paymentModel.findPaymentById(existingPayment.id);
-    }
-
-    // 3. Fetch & Validate Order
-    const order = await paymentModel.findOrderForPayment(paymentData.order_id);
-    if (!order) {
-        throw ApiError.notFound('Order not found');
-    }
-
-    if (order.status === 'PAID') {
-        throw ApiError.badRequest('This order is already paid');
-    }
-
-    if (order.status !== 'OPEN') {
-        throw ApiError.badRequest(`Cannot process payment for an order with status ${order.status}`);
-    }
-
-    // Check that the order shift is not already closed
-    const orderShift = await shiftModel.findShiftById(order.shift_id);
-    if (orderShift && orderShift.status === 'CLOSED') {
-        throw ApiError.badRequest('Cannot process payment for an order belonging to a closed shift');
-    }
-
-    // 4. Fetch Shop Settings (Exchange Rate)
-    const settings = await paymentModel.getShopSettings();
-    const exchangeRate = Number(settings.exchange_rate) || 4100;
-
-    // 5. Calculate Payment Amounts & Change
-    const orderSubtotalUsd = Number(order.subtotal);
-    const orderTotalUsd = Number(order.total);
-    if (orderSubtotalUsd <= 0 || orderTotalUsd < 0) {
-        throw ApiError.badRequest('Order subtotal must be greater than 0 and total cannot be negative');
-    }
-    const currency = paymentData.currency || 'USD';
-    const method = paymentData.method;
-
-    let pExchangeRate = 1.0;
-    let amount = orderTotalUsd;
-    let amountUsd = orderTotalUsd;
-
-    if (currency === 'KHR') {
-        pExchangeRate = exchangeRate;
-        amount = Math.round(orderTotalUsd * exchangeRate);
-        amountUsd = orderTotalUsd;
-    }
-
-    let receivedAmount = 0;
-    let changeUsd = 0;
-    let changeKhr = 0;
-
-    if (method === 'BANK_TRANSFER' || method === 'KHQR') {
-        // Manual Bank Transfer / KHQR: cashier types received amount or defaults to bill total
-        receivedAmount = paymentData.received_amount !== undefined && paymentData.received_amount !== null
-            ? Number(paymentData.received_amount)
-            : amount;
-
-        if (receivedAmount !== amount) {
-            throw ApiError.badRequest(
-                `For ${method}, the received amount (${receivedAmount} ${currency}) must equal the order total (${amount} ${currency})`
-            );
-        }
-        changeUsd = 0;
-        changeKhr = 0;
-    } else if (method === 'CASH') {
-        if ((paymentData.received_amount === undefined || paymentData.received_amount === null) && amount > 0) {
-            throw ApiError.badRequest('Received amount is required for CASH payment');
-        }
-        receivedAmount = paymentData.received_amount !== undefined && paymentData.received_amount !== null
-            ? Number(paymentData.received_amount)
-            : 0;
-        if (receivedAmount < amount) {
-            throw ApiError.badRequest(
-                `Received cash amount (${receivedAmount} ${currency}) is less than required order bill (${amount} ${currency})`
-            );
-        }
-
-        // Change calculation
-        const targetChangeCurrency = paymentData.change_currency || currency;
-        if (paymentData.change_usd !== undefined || paymentData.change_khr !== undefined) {
-            // Explicit override from cashier interface
-            changeUsd = Number(paymentData.change_usd) || 0;
-            changeKhr = Number(paymentData.change_khr) || 0;
-        } else if (currency === 'USD' && targetChangeCurrency === 'KHR') {
-            // USD cash payment with cross-currency change in KHR
-            changeUsd = 0;
-            changeKhr = Math.round((receivedAmount - amount) * exchangeRate);
-        } else if (currency === 'KHR' && targetChangeCurrency === 'USD') {
-            // KHR cash payment with cross-currency change in USD
-            changeUsd = Number(((receivedAmount - amount) / exchangeRate).toFixed(2));
-            changeKhr = 0;
-        } else if (currency === 'KHR') {
-            // KHR cash payment with KHR change
-            changeUsd = 0;
-            changeKhr = Math.round(receivedAmount - amount);
-        } else {
-            // USD cash payment with USD change
-            changeUsd = Number((receivedAmount - amount).toFixed(2));
-            changeKhr = 0;
-        }
-
-        // Verify cash balance against DB constraint chk_payments_cash:
-        // ABS(((received_amount - amount) / exchange_rate) - (change_usd + (change_khr / khr_per_usd))) <= 0.05
-        const cashBalanceDiff = ((receivedAmount - amount) / pExchangeRate) - (changeUsd + (changeKhr / exchangeRate));
-        if (Math.abs(cashBalanceDiff) > 0.05) {
-            throw ApiError.badRequest(
-                `Change amounts (USD: $${changeUsd}, KHR: ${changeKhr}៛) do not balance with received amount (${receivedAmount} ${currency}) for bill total (${amount} ${currency})`
-            );
+    if (hasClientIdempotencyKey) {
+        const existingPayment = await paymentModel.findPaymentByIdempotencyKey(idempotencyKey);
+        if (existingPayment) {
+            return await resolveExistingIdempotentPayment(existingPayment, paymentData.order_id);
         }
     }
 
-    const bankName = method !== 'CASH' && paymentData.bank_name && paymentData.bank_name.trim()
-        ? paymentData.bank_name.trim()
+    const bankName = method !== 'CASH' && paymentData.bank_name && String(paymentData.bank_name).trim()
+        ? String(paymentData.bank_name).trim()
         : null;
 
-    const referenceNote = paymentData.reference && paymentData.reference.trim()
-        ? paymentData.reference.trim()
+    const referenceNote = paymentData.reference && String(paymentData.reference).trim()
+        ? String(paymentData.reference).trim()
         : null;
 
-    // 6. Execute Transaction
+    // 4. Execute Transaction: Lock Order -> Lock Shifts (FOR SHARE) -> Compute Amounts -> Deduct Stock -> Insert Payment
     const connection = await pool.getConnection();
-    await connection.beginTransaction();
-
+    let txStarted = false;
+    let idempotentRecoveryError = null;
     let createdPaymentId;
+    let lockedOrder;
+    let lockedActiveShift;
+    let paymentCalc;
 
     try {
-        // A. Lock Order Row & Re-verify Status Inside Transaction
-        const lockedOrder = await paymentModel.findOrderForPayment(order.id, connection, true);
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // A. Lock Order Row Exclusively (FOR UPDATE) & Verify Status Inside Transaction
+        lockedOrder = await paymentModel.findOrderForPayment(paymentData.order_id, connection, true);
         if (!lockedOrder) {
             throw ApiError.notFound('Order not found');
         }
         if (lockedOrder.status === 'PAID') {
-            throw ApiError.badRequest('This order is already paid');
+            const paidError = ApiError.badRequest('This order is already paid');
+            if (hasClientIdempotencyKey) {
+                idempotentRecoveryError = paidError;
+            }
+            throw paidError;
         }
         if (lockedOrder.status !== 'OPEN') {
             throw ApiError.badRequest(`Cannot process payment for an order with status ${lockedOrder.status}`);
         }
 
-        // B. Prepare & Validate Automatic Recipe Stock Deduction Under Row Lock
-        const { items, addons } = await paymentModel.getOrderItemsForRecipeDeduction(order.id, connection);
+        // B. Lock Cashier Active Shift & Order Shift (FOR SHARE, ascending ID order) & Verify Both OPEN
+        const activeShiftId = Number(activeShift.id);
+        const orderShiftId = Number(lockedOrder.shift_id);
+        let lockedOrderShift;
+
+        if (orderShiftId === activeShiftId) {
+            lockedActiveShift = await shiftModel.findShiftForShare(activeShiftId, connection);
+            lockedOrderShift = lockedActiveShift;
+        } else if (activeShiftId < orderShiftId) {
+            lockedActiveShift = await shiftModel.findShiftForShare(activeShiftId, connection);
+            lockedOrderShift = await shiftModel.findShiftForShare(orderShiftId, connection);
+        } else {
+            lockedOrderShift = await shiftModel.findShiftForShare(orderShiftId, connection);
+            lockedActiveShift = await shiftModel.findShiftForShare(activeShiftId, connection);
+        }
+
+        if (!lockedActiveShift || lockedActiveShift.status !== 'OPEN') {
+            throw ApiError.badRequest('Your shift is no longer open. Please open a new shift to process payments.');
+        }
+        if (!lockedOrderShift || lockedOrderShift.status !== 'OPEN') {
+            throw ApiError.badRequest('Cannot process payment for an order belonging to a closed shift');
+        }
+
+        // C. Fetch Shop Settings & Compute Payment Amounts Strictly From Locked Order (Eliminates TOCTOU)
+        const settings = await paymentModel.getShopSettings(connection);
+        paymentCalc = calculatePaymentAmounts({
+            lockedOrder,
+            paymentData,
+            currency,
+            method,
+            settings
+        });
+
+        // D. Prepare & Validate Automatic Recipe Stock Deduction Under Row Lock
+        const { items, addons } = await paymentModel.getOrderItemsForRecipeDeduction(lockedOrder.id, connection);
         const allVariantIds = Array.from(new Set([
             ...items.map(i => i.variant_id),
             ...addons.map(a => a.addon_variant_id)
@@ -288,36 +399,36 @@ const processPayment = async ({ user, paymentData, ipAddress }) => {
             }
         }
 
-        // C. Insert Payment Record
+        // E. Insert Payment Record
         createdPaymentId = await paymentModel.insertPayment({
-            orderId: order.id,
-            shiftId: activeShift.id,
+            orderId: lockedOrder.id,
+            shiftId: lockedActiveShift.id,
             receivedBy: user.id,
             method,
             bankName,
             currency,
-            amount,
-            exchangeRate: pExchangeRate,
-            khrPerUsd: exchangeRate,
-            amountUsd,
-            receivedAmount,
-            changeUsd,
-            changeKhr,
+            amount: paymentCalc.amount,
+            exchangeRate: paymentCalc.pExchangeRate,
+            khrPerUsd: paymentCalc.exchangeRate,
+            amountUsd: paymentCalc.amountUsd,
+            receivedAmount: paymentCalc.receivedAmount,
+            changeUsd: paymentCalc.changeUsd,
+            changeKhr: paymentCalc.changeKhr,
             reference: referenceNote,
             idempotencyKey
         }, connection);
 
-        // D. Update Order Status to PAID
-        const affectedRows = await paymentModel.updateOrderStatusToPaid(order.id, connection);
-        if (affectedRows === 0) {
-            throw ApiError.badRequest('Failed to update order status to PAID. Order might have already been processed.');
+        // F. Update Order Status to PAID (strictly verify affectedRows === 1)
+        const affectedRows = await paymentModel.updateOrderStatusToPaid(lockedOrder.id, connection);
+        if (affectedRows !== 1) {
+            throw ApiError.conflict('Failed to update order status to PAID. Order might have already been processed.');
         }
 
-        // E. Record Stock Movements & Deduct Aggregated Stock per Ingredient
+        // G. Record Stock Movements & Deduct Aggregated Stock per Ingredient
         for (const mov of plannedMovements) {
             await paymentModel.insertStockMovement({
                 ingredientId: mov.ingredientId,
-                orderId: order.id,
+                orderId: lockedOrder.id,
                 quantityChange: -mov.usedQty,
                 reason: mov.reason || null,
                 idempotencyKey: mov.movementKey,
@@ -331,19 +442,34 @@ const processPayment = async ({ user, paymentData, ipAddress }) => {
 
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
-        if (error.errno === 1062 && idempotencyKey) {
-            const concurrentPayment = await paymentModel.findPaymentByIdempotencyKey(idempotencyKey);
-            if (concurrentPayment) {
-                return await paymentModel.findPaymentById(concurrentPayment.id);
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback processPayment transaction:', rollbackError.message);
             }
         }
-        throw error;
+        if (error === idempotentRecoveryError) {
+            // Defer idempotency pool lookup until after connection.release() in finally
+        } else if (error.errno === 1062 && hasClientIdempotencyKey) {
+            idempotentRecoveryError = error;
+        } else {
+            throw error;
+        }
     } finally {
         connection.release();
     }
 
-    // 7. Record Audit Log
+    // Post-release idempotency recovery (never queries pool while holding a checked-out tx connection)
+    if (idempotentRecoveryError) {
+        const concurrentPayment = await paymentModel.findPaymentByIdempotencyKey(idempotencyKey);
+        if (concurrentPayment) {
+            return await resolveExistingIdempotentPayment(concurrentPayment, paymentData.order_id);
+        }
+        throw idempotentRecoveryError;
+    }
+
+    // 5. Record Audit Log
     try {
         await auditLogsModel.insertAuditLog({
             userId: user.id,
@@ -351,16 +477,16 @@ const processPayment = async ({ user, paymentData, ipAddress }) => {
             tableName: 'payments',
             recordId: createdPaymentId,
             details: {
-                order_id: order.id,
-                receipt_no: order.receipt_no,
-                shift_id: activeShift.id,
+                order_id: lockedOrder.id,
+                receipt_no: lockedOrder.receipt_no,
+                shift_id: lockedActiveShift.id,
                 method,
                 bank_name: bankName,
                 currency,
-                amount,
-                received_amount: receivedAmount,
-                change_usd: changeUsd,
-                change_khr: changeKhr,
+                amount: paymentCalc.amount,
+                received_amount: paymentCalc.receivedAmount,
+                change_usd: paymentCalc.changeUsd,
+                change_khr: paymentCalc.changeKhr,
                 reference: referenceNote
             },
             ipAddress
@@ -369,7 +495,7 @@ const processPayment = async ({ user, paymentData, ipAddress }) => {
         console.error('Failed to write audit log for processPayment:', err.message);
     }
 
-    // 8. Return Complete Payment Record
+    // 6. Return Complete Payment Record
     return await paymentModel.findPaymentById(createdPaymentId);
 };
 

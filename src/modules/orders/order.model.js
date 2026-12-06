@@ -280,6 +280,34 @@ const insertOrderItemAddon = async ({
     return result.insertId;
 };
 
+const findOrderForUpdate = async (orderId, connection = pool) => {
+    const [rows] = await connection.query(
+        `SELECT
+            id,
+            receipt_no,
+            cashier_id,
+            shift_id,
+            order_type,
+            table_no,
+            status,
+            CAST(subtotal AS DOUBLE) AS subtotal,
+            discount_code_id,
+            discount_type,
+            CAST(discount_value AS DOUBLE) AS discount_value,
+            CAST(discount_amount AS DOUBLE) AS discount_amount,
+            discount_approved_by,
+            discount_reason,
+            note,
+            updated_at
+         FROM orders
+         WHERE id = ?
+         LIMIT 1
+         FOR UPDATE`,
+        [orderId]
+    );
+    return rows[0] || null;
+};
+
 const findOrderById = async (orderId, connection = pool) => {
     const [orderRows] = await connection.query(
         `SELECT 
@@ -694,6 +722,7 @@ module.exports = {
     cancelOrderById,
     insertOrderItem,
     insertOrderItemAddon,
+    findOrderForUpdate,
     findOrderById,
     findAllOrders,
     countAllOrders,
