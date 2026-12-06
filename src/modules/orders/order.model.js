@@ -1,4 +1,7 @@
 const { connection: pool } = require('../../config/db.config');
+const ApiError = require('../../utils/api-error');
+const { isFkConstraintError } = require('../../utils/db-error.util');
+const shiftModel = require('../shifts/shift.model');
 
 const generateReceiptNo = async (connection = pool) => {
     const now = new Date();
@@ -641,31 +644,107 @@ const countAllOrders = async ({
 
 const deleteOrderById = async (orderId) => {
     const connection = await pool.getConnection();
+    let txStarted = false;
     try {
         await connection.beginTransaction();
-        await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+        txStarted = true;
 
-        // Reverse any net stock change caused by this order (e.g., if order was PAID and not REFUNDED)
-        const [stockRows] = await connection.query(
-            `SELECT ingredient_id, SUM(quantity_change) AS net_change
-             FROM stock_movements
-             WHERE order_id = ?
-             GROUP BY ingredient_id`,
+        // Global lock hierarchy: orders -> shifts (ASC) -> {ingredients (ASC), discount_codes}
+        const [orderMetaRows] = await connection.query(
+            'SELECT id, shift_id, status, discount_code_id FROM orders WHERE id = ? LIMIT 1 FOR UPDATE',
             [orderId]
         );
-        for (const row of stockRows) {
-            const netChange = Number(row.net_change || 0);
-            if (netChange !== 0) {
-                await connection.query(
-                    `UPDATE ingredients
-                     SET current_stock = GREATEST(0, current_stock - ?)
-                     WHERE id = ?`,
-                    [netChange, row.ingredient_id]
-                );
+        if (orderMetaRows.length === 0) {
+            await connection.rollback();
+            txStarted = false;
+            return false;
+        }
+        const orderMeta = orderMetaRows[0];
+
+        // Collect all shifts touched by this order (order shift, cross-shift payment shifts, cross-shift refund shifts)
+        const affectedShiftIdSet = new Set();
+        if (orderMeta.shift_id !== null && orderMeta.shift_id !== undefined) {
+            affectedShiftIdSet.add(Number(orderMeta.shift_id));
+        }
+        const [paymentShiftRows] = await connection.query(
+            'SELECT DISTINCT shift_id FROM payments WHERE order_id = ?',
+            [orderId]
+        );
+        for (const row of paymentShiftRows) {
+            if (row.shift_id !== null && row.shift_id !== undefined) {
+                affectedShiftIdSet.add(Number(row.shift_id));
+            }
+        }
+        const [refundShiftRows] = await connection.query(
+            'SELECT DISTINCT shift_id FROM refunds WHERE order_id = ?',
+            [orderId]
+        );
+        for (const row of refundShiftRows) {
+            if (row.shift_id !== null && row.shift_id !== undefined) {
+                affectedShiftIdSet.add(Number(row.shift_id));
             }
         }
 
-        await connection.query(`DELETE FROM stock_movements WHERE order_id = ? AND movement_type = 'RETURN'`, [orderId]);
+        const affectedShiftIds = Array.from(affectedShiftIdSet).sort((a, b) => a - b);
+        let closedShiftIds = [];
+        if (affectedShiftIds.length > 0) {
+            const [lockedShifts] = await connection.query(
+                'SELECT id, status FROM shifts WHERE id IN (?) ORDER BY id ASC FOR UPDATE',
+                [affectedShiftIds]
+            );
+            closedShiftIds = lockedShifts
+                .filter((s) => s.status === 'CLOSED')
+                .map((s) => Number(s.id));
+        }
+
+        // Reverse any net stock change caused by this order (lock ingredients ASC BEFORE locking stock_movements rows)
+        const [stockIngredientRows] = await connection.query(
+            `SELECT DISTINCT ingredient_id
+             FROM stock_movements
+             WHERE order_id = ?
+             ORDER BY ingredient_id ASC`,
+            [orderId]
+        );
+        if (stockIngredientRows.length > 0) {
+            const ingredientIds = stockIngredientRows.map((row) => Number(row.ingredient_id));
+            await connection.query(
+                'SELECT id FROM ingredients WHERE id IN (?) ORDER BY id ASC FOR UPDATE',
+                [ingredientIds]
+            );
+            const [movementRows] = await connection.query(
+                `SELECT ingredient_id, CAST(quantity_change AS DOUBLE) AS quantity_change
+                 FROM stock_movements
+                 WHERE order_id = ?
+                 ORDER BY id ASC
+                 FOR UPDATE`,
+                [orderId]
+            );
+            const netByIngredient = new Map();
+            for (const row of movementRows) {
+                const ingId = Number(row.ingredient_id);
+                const prev = netByIngredient.get(ingId) || 0;
+                netByIngredient.set(ingId, Number((prev + Number(row.quantity_change || 0)).toFixed(4)));
+            }
+            for (const ingId of ingredientIds) {
+                const netChange = netByIngredient.get(ingId) || 0;
+                if (netChange !== 0) {
+                    await connection.query(
+                        `UPDATE ingredients
+                         SET current_stock = GREATEST(0, current_stock - ?)
+                         WHERE id = ?`,
+                        [netChange, ingId]
+                    );
+                }
+            }
+        }
+
+        // Delete strictly leaf-to-parent with FK constraints enforced
+        await connection.query(
+            `DELETE child FROM stock_movements child
+             JOIN stock_movements parent ON child.source_movement_id = parent.id
+             WHERE parent.order_id = ?`,
+            [orderId]
+        );
         await connection.query('DELETE FROM stock_movements WHERE order_id = ?', [orderId]);
         await connection.query('DELETE FROM refunds WHERE order_id = ?', [orderId]);
         await connection.query('DELETE FROM payments WHERE order_id = ?', [orderId]);
@@ -676,35 +755,43 @@ const deleteOrderById = async (orderId) => {
             [orderId]
         );
         await connection.query('DELETE FROM order_items WHERE order_id = ?', [orderId]);
-        const [orderMetaRows] = await connection.query(
-            'SELECT status, discount_code_id FROM orders WHERE id = ? LIMIT 1',
-            [orderId]
-        );
         const [result] = await connection.query('DELETE FROM orders WHERE id = ?', [orderId]);
 
         if (
             result.affectedRows > 0 &&
-            orderMetaRows[0] &&
-            orderMetaRows[0].status !== 'CANCELLED' &&
-            orderMetaRows[0].discount_code_id
+            orderMeta.status !== 'CANCELLED' &&
+            orderMeta.discount_code_id
         ) {
             await connection.query(
                 `UPDATE discount_codes
                  SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END
                  WHERE id = ?`,
-                [orderMetaRows[0].discount_code_id]
+                [orderMeta.discount_code_id]
             );
+        }
+
+        // Atomically resync expected cash drawer for all affected CLOSED shifts inside the same transaction
+        if (result.affectedRows > 0) {
+            for (const closedShiftId of closedShiftIds) {
+                await shiftModel.syncClosedShiftExpectedCash(closedShiftId, connection);
+            }
         }
 
         await connection.commit();
         return result.affectedRows > 0;
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteOrderById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict('Cannot delete order because it is still referenced by dependent records.');
+        }
         throw error;
     } finally {
-        try {
-            await connection.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
         connection.release();
     }
 };

@@ -168,18 +168,23 @@ const deleteUser = async ({ id, removerId, ipAddress }) => {
     }
 
     // 3. Prevent deleting the last remaining active OWNER
-    if (user.role === 'OWNER') {
+    if (user.role === 'OWNER' && user.is_active) {
         const activeOwners = await userModel.countActiveOwners();
         if (activeOwners <= 1) {
             throw ApiError.badRequest('Cannot delete the only remaining active OWNER in the system');
         }
     }
 
-    // 4. Revoke all active sessions for this user
-    await userModel.revokeUserSessions(id);
+    // 4. Reject hard-delete if user has any historical transactions (preserve financial/audit integrity)
+    const hasTransactions = await userModel.checkUserHasTransactions(id);
+    if (hasTransactions) {
+        throw ApiError.conflict(
+            'Cannot delete user because this account has existing transaction history. Please deactivate the user instead.'
+        );
+    }
 
-    // 5. Delete user from database (reassigning any historical transactions to removerId)
-    await userModel.deleteUserById(id, removerId);
+    // 5. Delete user atomically (FK-safe; cascades refresh_tokens & password_resets, nulls audit_logs.user_id)
+    await userModel.deleteUserById(id);
 
     // 6. Audit log
     try {

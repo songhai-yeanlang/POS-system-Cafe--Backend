@@ -141,10 +141,10 @@ const deleteCategory = async ({ id, deleterId, ipAddress }) => {
         throw ApiError.notFound('Category not found');
     }
 
-    const usedInOpenOrders = await productModel.isCategoryUsedInOpenOrders(id);
-    if (usedInOpenOrders) {
-        throw ApiError.badRequest(
-            `Cannot delete category '${category.name}' because its products are currently used in an open/unpaid order. Please complete or cancel the open order first.`
+    const usedInOrders = await productModel.isCategoryUsedInOrders(id);
+    if (usedInOrders) {
+        throw ApiError.conflict(
+            `Cannot delete category '${category.name}' because its products have existing order history. Please deactivate the category instead.`
         );
     }
 
@@ -262,9 +262,11 @@ const createProduct = async ({
 
     // 4. Insert product with variants using an explicit transaction
     const connection = await pool.getConnection();
+    let txStarted = false;
     let productId;
     try {
         await connection.beginTransaction();
+        txStarted = true;
 
         // 4a. Insert product record
         productId = await productModel.insertProduct({
@@ -292,7 +294,13 @@ const createProduct = async ({
 
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback createProduct transaction:', rollbackError.message);
+            }
+        }
         if (error.errno === 1062 || error.code === 'ER_DUP_ENTRY') {
             throw ApiError.conflict(`Duplicate entry: a product or variant with this name already exists`);
         }
@@ -359,8 +367,14 @@ const updateProduct = async ({ id, updateData, updaterId, ipAddress }) => {
 
     // 5. Run update in transaction
     const connection = await pool.getConnection();
+    let txStarted = false;
+    const shouldRemoveOldImage =
+        updateData.image !== undefined &&
+        updateData.image !== currentProduct.image &&
+        Boolean(currentProduct.image);
     try {
         await connection.beginTransaction();
+        txStarted = true;
 
         // 5a. Update main product fields
         const productFields = {};
@@ -381,14 +395,6 @@ const updateProduct = async ({ id, updateData, updaterId, ipAddress }) => {
 
         if (Object.keys(productFields).length > 0) {
             await productModel.updateProductById(id, productFields, connection);
-        }
-
-        if (
-            updateData.image !== undefined &&
-            updateData.image !== currentProduct.image &&
-            currentProduct.image
-        ) {
-            safeRemoveLocalProductImage(currentProduct.image);
         }
 
         // 5b. Update variants if provided
@@ -444,10 +450,10 @@ const updateProduct = async ({ id, updateData, updaterId, ipAddress }) => {
             // Check variants that were in DB but not present in updateData.variants
             for (const existingV of existingVariants) {
                 if (!updatedVariantIds.has(existingV.id)) {
-                    const variantInOpenOrder = await productModel.isVariantUsedInOpenOrders(existingV.id, connection);
-                    if (variantInOpenOrder) {
-                        throw ApiError.badRequest(
-                            `Cannot remove variant '${existingV.name}' because it is currently used in an open/unpaid order. Please complete or cancel the open order first.`
+                    const variantUsedInOrders = await productModel.isVariantUsedInOrders(existingV.id, connection);
+                    if (variantUsedInOrders) {
+                        throw ApiError.conflict(
+                            `Cannot remove variant '${existingV.name}' because it has existing order history. Please deactivate it instead.`
                         );
                     }
                     await productModel.deleteVariantById(existingV.id, connection);
@@ -457,13 +463,24 @@ const updateProduct = async ({ id, updateData, updaterId, ipAddress }) => {
 
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback updateProduct transaction:', rollbackError.message);
+            }
+        }
         if (error.errno === 1062 || error.code === 'ER_DUP_ENTRY') {
             throw ApiError.conflict(`Duplicate entry: a product or variant with this name already exists`);
         }
         throw error;
     } finally {
         connection.release();
+    }
+
+    // Remove replaced local image only after DB transaction commits
+    if (shouldRemoveOldImage) {
+        safeRemoveLocalProductImage(currentProduct.image);
     }
 
     // 6. Audit log
@@ -494,10 +511,10 @@ const deleteProduct = async ({ id, deleterId, ipAddress }) => {
         throw ApiError.notFound('Product not found');
     }
 
-    const usedInOpenOrders = await productModel.isProductUsedInOpenOrders(id);
-    if (usedInOpenOrders) {
-        throw ApiError.badRequest(
-            `Cannot delete product '${product.name}' because it is currently used in an open/unpaid order. Please complete or cancel the open order first.`
+    const usedInOrders = await productModel.isProductUsedInOrders(id);
+    if (usedInOrders) {
+        throw ApiError.conflict(
+            `Cannot delete product '${product.name}' because it has existing order history. Please deactivate the product instead.`
         );
     }
 

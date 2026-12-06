@@ -334,10 +334,21 @@ const deleteIngredient = async ({ id, deleterId, ipAddress }) => {
         throw ApiError.notFound('Ingredient not found');
     }
 
-    const recipeCount = await inventoryModel.countRecipesByIngredientId(id);
     const movementCount = await inventoryModel.countStockMovementsByIngredientId(id);
+    if (movementCount > 0) {
+        throw ApiError.conflict(
+            `Cannot delete ingredient '${ingredient.name}' because it has existing stock movement history (${movementCount} record(s)). Please deactivate the ingredient instead.`
+        );
+    }
 
-    // 2. Delete ingredient along with its recipes and stock movements
+    const recipeCount = await inventoryModel.countRecipesByIngredientId(id);
+    if (recipeCount > 0) {
+        throw ApiError.conflict(
+            `Cannot delete ingredient '${ingredient.name}' because it is currently used in ${recipeCount} recipe(s). Please remove it from recipes first or deactivate the ingredient instead.`
+        );
+    }
+
+    // 2. Delete unused ingredient safely with FK constraints enforced
     await inventoryModel.deleteIngredientById(id);
 
     // 3. Record audit log
@@ -366,6 +377,16 @@ const deleteStockMovement = async ({ id, deleterId, ipAddress }) => {
     const movement = await inventoryModel.findStockMovementById(id);
     if (!movement) {
         throw ApiError.notFound('Stock movement not found');
+    }
+
+    if (
+        (movement.order_id !== null && movement.order_id !== undefined) ||
+        movement.movement_type === 'SALE' ||
+        movement.movement_type === 'RETURN'
+    ) {
+        throw ApiError.conflict(
+            'Cannot directly delete an order-linked stock movement (SALE/RETURN). Please refund or delete the order instead.'
+        );
     }
 
     await inventoryModel.deleteStockMovementById(id);

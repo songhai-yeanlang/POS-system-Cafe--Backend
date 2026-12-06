@@ -1,4 +1,6 @@
 const { connection: pool } = require('../../config/db.config');
+const ApiError = require('../../utils/api-error');
+const { isFkConstraintError } = require('../../utils/db-error.util');
 
 const findAllCategories = async ({ isActive, search } = {}) => {
     let sql = `
@@ -139,13 +141,31 @@ const updateCategoryById = async (id, updateData = {}) => {
 
 const deleteCategoryById = async (id) => {
     const connection = await pool.getConnection();
+    let txStarted = false;
     let removedImages = [];
     try {
         await connection.beginTransaction();
-        await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+        txStarted = true;
+
+        const [catRows] = await connection.query(
+            'SELECT id FROM categories WHERE id = ? LIMIT 1 FOR UPDATE',
+            [id]
+        );
+        if (catRows.length === 0) {
+            await connection.rollback();
+            txStarted = false;
+            return { deleted: false, removedImages: [] };
+        }
+
+        const usedInOrders = await isCategoryUsedInOrders(id, connection);
+        if (usedInOrders) {
+            throw ApiError.conflict(
+                'Cannot delete category because its products have existing order history. Please deactivate the category instead.'
+            );
+        }
 
         const [products] = await connection.query(
-            'SELECT id, image FROM products WHERE category_id = ?',
+            'SELECT id, image FROM products WHERE category_id = ? ORDER BY id ASC FOR UPDATE',
             [id]
         );
         removedImages = products.map((p) => p.image).filter(Boolean);
@@ -175,12 +195,20 @@ const deleteCategoryById = async (id) => {
             removedImages
         };
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteCategoryById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete category because its products have existing order history. Please deactivate the category instead.'
+            );
+        }
         throw error;
     } finally {
-        try {
-            await connection.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
         connection.release();
     }
 };
@@ -475,15 +503,54 @@ const updateVariantById = async (id, data = {}, connection = null) => {
 const deleteVariantById = async (id, connection = null) => {
     const ownConnection = !connection;
     const db = connection || (await pool.getConnection());
+    let txStarted = false;
     try {
-        await db.query('SET FOREIGN_KEY_CHECKS = 0');
+        if (ownConnection) {
+            await db.beginTransaction();
+            txStarted = true;
+        }
+
+        const [variantRows] = await db.query(
+            'SELECT id FROM product_variants WHERE id = ? LIMIT 1 FOR UPDATE',
+            [id]
+        );
+        if (variantRows.length === 0) {
+            if (ownConnection) {
+                await db.rollback();
+                txStarted = false;
+            }
+            return 0;
+        }
+
+        const usedInOrders = await isVariantUsedInOrders(id, db);
+        if (usedInOrders) {
+            throw ApiError.conflict(
+                'Cannot delete variant because it has existing order history. Please deactivate the variant instead.'
+            );
+        }
+
         await db.query('DELETE FROM recipes WHERE variant_id = ?', [id]);
         const [result] = await db.query('DELETE FROM product_variants WHERE id = ?', [id]);
+
+        if (ownConnection) {
+            await db.commit();
+        }
         return result.affectedRows;
+    } catch (error) {
+        if (ownConnection && txStarted) {
+            try {
+                await db.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteVariantById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete variant because it has existing order history. Please deactivate the variant instead.'
+            );
+        }
+        throw error;
     } finally {
-        try {
-            await db.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
         if (ownConnection) {
             db.release();
         }
@@ -522,11 +589,31 @@ const isVariantUsedInOpenOrders = async (variantId, connection = null) => {
 const deleteProductById = async (id, connection = null) => {
     const ownConnection = !connection;
     const db = connection || (await pool.getConnection());
+    let txStarted = false;
     try {
         if (ownConnection) {
             await db.beginTransaction();
+            txStarted = true;
         }
-        await db.query('SET FOREIGN_KEY_CHECKS = 0');
+
+        const [productRows] = await db.query(
+            'SELECT id FROM products WHERE id = ? LIMIT 1 FOR UPDATE',
+            [id]
+        );
+        if (productRows.length === 0) {
+            if (ownConnection) {
+                await db.rollback();
+                txStarted = false;
+            }
+            return false;
+        }
+
+        const usedInOrders = await isProductUsedInOrders(id, db);
+        if (usedInOrders) {
+            throw ApiError.conflict(
+                'Cannot delete product because it has existing order history. Please deactivate the product instead.'
+            );
+        }
 
         await db.query(
             `DELETE r FROM recipes r
@@ -542,14 +629,20 @@ const deleteProductById = async (id, connection = null) => {
         }
         return result.affectedRows > 0;
     } catch (error) {
-        if (ownConnection) {
-            await db.rollback();
+        if (ownConnection && txStarted) {
+            try {
+                await db.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteProductById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete product because it has existing order history. Please deactivate the product instead.'
+            );
         }
         throw error;
     } finally {
-        try {
-            await db.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
         if (ownConnection) {
             db.release();
         }
@@ -589,6 +682,25 @@ const isProductUsedInOpenOrders = async (productId, connection = null) => {
              JOIN product_variants pv ON pv.id = oia.addon_variant_id
              WHERE pv.product_id = ? AND o.status = 'OPEN') AS total`,
         [productId, productId]
+    );
+    return Number(rows[0]?.total || 0) > 0;
+};
+
+const isCategoryUsedInOrders = async (categoryId, connection = null) => {
+    const db = connection || pool;
+    const [rows] = await db.query(
+        `SELECT
+            (SELECT COUNT(*)
+             FROM order_items oi
+             JOIN product_variants pv ON pv.id = oi.variant_id
+             JOIN products p ON p.id = pv.product_id
+             WHERE p.category_id = ?) +
+            (SELECT COUNT(*)
+             FROM order_item_addons oia
+             JOIN product_variants pv ON pv.id = oia.addon_variant_id
+             JOIN products p ON p.id = pv.product_id
+             WHERE p.category_id = ?) AS total`,
+        [categoryId, categoryId]
     );
     return Number(rows[0]?.total || 0) > 0;
 };
@@ -640,6 +752,7 @@ module.exports = {
     deleteProductById,
     isProductUsedInOrders,
     isProductUsedInOpenOrders,
+    isCategoryUsedInOrders,
     isCategoryUsedInOpenOrders
 };
 

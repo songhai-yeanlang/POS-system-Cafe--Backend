@@ -1,4 +1,6 @@
 const { connection: pool } = require('../../config/db.config');
+const ApiError = require('../../utils/api-error');
+const { isFkConstraintError } = require('../../utils/db-error.util');
 
 const findActiveShiftByUserId = async (userId, connection = pool) => {
     const [rows] = await connection.query(
@@ -323,38 +325,126 @@ const syncClosedShiftExpectedCash = async (shiftId, connection = pool) => {
 
 const deleteShiftById = async (shiftId) => {
     const connection = await pool.getConnection();
+    let txStarted = false;
+    let hasSeqLock = false;
     try {
         await connection.beginTransaction();
-        await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+        txStarted = true;
+
+        // Global lock hierarchy: GET_LOCK('coffee_pos_order_seq') -> orders (ASC) -> shifts -> {discount_codes, ingredients, expenses}
+        const [lockRows] = await connection.query("SELECT GET_LOCK('coffee_pos_order_seq', 5) AS acquired");
+        hasSeqLock = Number(lockRows[0]?.acquired) === 1;
+        if (!hasSeqLock) {
+            throw ApiError.conflict('Server is busy processing orders. Please try again.');
+        }
 
         const [orderRows] = await connection.query(
-            'SELECT id FROM orders WHERE shift_id = ? FOR UPDATE',
+            'SELECT id FROM orders WHERE shift_id = ? ORDER BY id ASC FOR UPDATE',
             [shiftId]
         );
+        const [shiftRows] = await connection.query(
+            'SELECT id, status FROM shifts WHERE id = ? LIMIT 1 FOR UPDATE',
+            [shiftId]
+        );
+        if (shiftRows.length === 0) {
+            await connection.rollback();
+            txStarted = false;
+            return false;
+        }
+
+        // Prevent cross-shift financial corruption (e.g., deleting Shift 2 must not wipe payments/refunds of Shift 1's orders, nor vice versa)
+        const [crossShiftPaymentsInShift] = await connection.query(
+            `SELECT COUNT(*) AS total
+             FROM payments p
+             JOIN orders o ON o.id = p.order_id
+             WHERE p.shift_id = ? AND o.shift_id <> ?`,
+            [shiftId, shiftId]
+        );
+        const [crossShiftRefundsInShift] = await connection.query(
+            `SELECT COUNT(*) AS total
+             FROM refunds r
+             JOIN orders o ON o.id = r.order_id
+             WHERE r.shift_id = ? AND o.shift_id <> ?`,
+            [shiftId, shiftId]
+        );
+        const [crossShiftOrderPayments] = await connection.query(
+            `SELECT COUNT(*) AS total
+             FROM payments p
+             JOIN orders o ON o.id = p.order_id
+             WHERE o.shift_id = ? AND p.shift_id <> ?`,
+            [shiftId, shiftId]
+        );
+        const [crossShiftOrderRefunds] = await connection.query(
+            `SELECT COUNT(*) AS total
+             FROM refunds r
+             JOIN orders o ON o.id = r.order_id
+             WHERE o.shift_id = ? AND r.shift_id <> ?`,
+            [shiftId, shiftId]
+        );
+
+        const crossShiftTotal =
+            Number(crossShiftPaymentsInShift[0]?.total || 0) +
+            Number(crossShiftRefundsInShift[0]?.total || 0) +
+            Number(crossShiftOrderPayments[0]?.total || 0) +
+            Number(crossShiftOrderRefunds[0]?.total || 0);
+
+        if (crossShiftTotal > 0) {
+            throw ApiError.conflict(
+                'Cannot delete shift because it has cross-shift payments or refunds linked to orders in another shift. Delete the linked orders first to preserve financial integrity.'
+            );
+        }
+
         if (orderRows.length > 0) {
             const orderIds = orderRows.map((o) => o.id);
 
-            // Reverse any net stock change caused by orders in this shift
-            const [stockRows] = await connection.query(
-                `SELECT ingredient_id, SUM(quantity_change) AS net_change
+            // Reverse any net stock change caused by orders in this shift (lock ingredients ASC BEFORE locking stock_movements rows)
+            const [stockIngredientRows] = await connection.query(
+                `SELECT DISTINCT ingredient_id
                  FROM stock_movements
                  WHERE order_id IN (?)
-                 GROUP BY ingredient_id`,
+                 ORDER BY ingredient_id ASC`,
                 [orderIds]
             );
-            for (const row of stockRows) {
-                const netChange = Number(row.net_change || 0);
-                if (netChange !== 0) {
-                    await connection.query(
-                        `UPDATE ingredients
-                         SET current_stock = GREATEST(0, current_stock - ?)
-                         WHERE id = ?`,
-                        [netChange, row.ingredient_id]
-                    );
+            if (stockIngredientRows.length > 0) {
+                const ingredientIds = stockIngredientRows.map((row) => Number(row.ingredient_id));
+                await connection.query(
+                    'SELECT id FROM ingredients WHERE id IN (?) ORDER BY id ASC FOR UPDATE',
+                    [ingredientIds]
+                );
+                const [movementRows] = await connection.query(
+                    `SELECT ingredient_id, CAST(quantity_change AS DOUBLE) AS quantity_change
+                     FROM stock_movements
+                     WHERE order_id IN (?)
+                     ORDER BY id ASC
+                     FOR UPDATE`,
+                    [orderIds]
+                );
+                const netByIngredient = new Map();
+                for (const row of movementRows) {
+                    const ingId = Number(row.ingredient_id);
+                    const prev = netByIngredient.get(ingId) || 0;
+                    netByIngredient.set(ingId, Number((prev + Number(row.quantity_change || 0)).toFixed(4)));
+                }
+                for (const ingId of ingredientIds) {
+                    const netChange = netByIngredient.get(ingId) || 0;
+                    if (netChange !== 0) {
+                        await connection.query(
+                            `UPDATE ingredients
+                             SET current_stock = GREATEST(0, current_stock - ?)
+                             WHERE id = ?`,
+                            [netChange, ingId]
+                        );
+                    }
                 }
             }
 
-            await connection.query(`DELETE FROM stock_movements WHERE order_id IN (?) AND movement_type = 'RETURN'`, [orderIds]);
+            // Delete strictly leaf-to-parent with FK constraints enforced
+            await connection.query(
+                `DELETE child FROM stock_movements child
+                 JOIN stock_movements parent ON child.source_movement_id = parent.id
+                 WHERE parent.order_id IN (?)`,
+                [orderIds]
+            );
             await connection.query('DELETE FROM stock_movements WHERE order_id IN (?)', [orderIds]);
             await connection.query('DELETE FROM refunds WHERE order_id IN (?)', [orderIds]);
             await connection.query('DELETE FROM payments WHERE order_id IN (?)', [orderIds]);
@@ -366,12 +456,13 @@ const deleteShiftById = async (shiftId) => {
             );
             await connection.query('DELETE FROM order_items WHERE order_id IN (?)', [orderIds]);
 
-            // Restore discount_codes.used_count for non-cancelled orders in this shift
+            // Restore discount_codes.used_count for non-cancelled orders in this shift (ascending ID order)
             const [discountRows] = await connection.query(
                 `SELECT discount_code_id, COUNT(*) AS used_in_shift
                  FROM orders
                  WHERE shift_id = ? AND status != 'CANCELLED' AND discount_code_id IS NOT NULL
-                 GROUP BY discount_code_id`,
+                 GROUP BY discount_code_id
+                 ORDER BY discount_code_id ASC`,
                 [shiftId]
             );
             for (const dRow of discountRows) {
@@ -385,23 +476,35 @@ const deleteShiftById = async (shiftId) => {
                     );
                 }
             }
+
+            await connection.query('DELETE FROM orders WHERE shift_id = ?', [shiftId]);
         }
 
-        await connection.query('DELETE FROM refunds WHERE shift_id = ?', [shiftId]);
-        await connection.query('DELETE FROM payments WHERE shift_id = ?', [shiftId]);
-        await connection.query('DELETE FROM orders WHERE shift_id = ?', [shiftId]);
         await connection.query('DELETE FROM expenses WHERE shift_id = ?', [shiftId]);
         const [result] = await connection.query('DELETE FROM shifts WHERE id = ?', [shiftId]);
 
         await connection.commit();
         return result.affectedRows > 0;
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteShiftById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete shift because it is still referenced by dependent payments, refunds, orders, or expenses.'
+            );
+        }
         throw error;
     } finally {
-        try {
-            await connection.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
+        if (hasSeqLock) {
+            try {
+                await connection.query("SELECT RELEASE_LOCK('coffee_pos_order_seq')");
+            } catch (_) {}
+        }
         connection.release();
     }
 };

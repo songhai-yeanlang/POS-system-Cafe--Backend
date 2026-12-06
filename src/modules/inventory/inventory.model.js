@@ -1,4 +1,6 @@
 const { connection: pool } = require('../../config/db.config');
+const ApiError = require('../../utils/api-error');
+const { isFkConstraintError } = require('../../utils/db-error.util');
 
 const findAllIngredients = async ({ isActive, search, unit, lowStock, limit, offset } = {}) => {
     let sql = `
@@ -275,60 +277,114 @@ const countStockMovementsByIngredientId = async (ingredientId, connection = pool
 
 const deleteIngredientById = async (id) => {
     const connection = await pool.getConnection();
+    let txStarted = false;
     try {
         await connection.beginTransaction();
-        await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+        txStarted = true;
 
-        await connection.query('DELETE FROM recipes WHERE ingredient_id = ?', [id]);
-        await connection.query('DELETE FROM stock_movements WHERE ingredient_id = ?', [id]);
+        const lockedIngredient = await findIngredientByIdForUpdate(id, connection);
+        if (!lockedIngredient) {
+            await connection.rollback();
+            txStarted = false;
+            return 0;
+        }
+
+        const movementCount = await countStockMovementsByIngredientId(id, connection);
+        if (movementCount > 0) {
+            throw ApiError.conflict(
+                `Cannot delete ingredient because it has existing stock movement history (${movementCount} record(s)). Please deactivate the ingredient instead.`
+            );
+        }
+
+        const recipeCount = await countRecipesByIngredientId(id, connection);
+        if (recipeCount > 0) {
+            throw ApiError.conflict(
+                `Cannot delete ingredient because it is currently used in ${recipeCount} recipe(s). Please remove it from recipes first or deactivate the ingredient instead.`
+            );
+        }
+
         const [result] = await connection.query('DELETE FROM ingredients WHERE id = ?', [id]);
 
         await connection.commit();
         return result.affectedRows;
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteIngredientById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete ingredient because it is referenced by existing recipes or stock movements. Please deactivate the ingredient instead.'
+            );
+        }
         throw error;
     } finally {
-        try {
-            await connection.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
         connection.release();
     }
 };
 
 const deleteStockMovementById = async (id) => {
+    // Pre-read movement metadata to discover ingredient_id so lock order strictly obeys ingredients -> stock_movements
+    const [hintRows] = await pool.query(
+        'SELECT id, ingredient_id, order_id, movement_type FROM stock_movements WHERE id = ? LIMIT 1',
+        [id]
+    );
+    if (hintRows.length === 0) {
+        return false;
+    }
+
+    const hint = hintRows[0];
+    if (
+        (hint.order_id !== null && hint.order_id !== undefined) ||
+        hint.movement_type === 'SALE' ||
+        hint.movement_type === 'RETURN'
+    ) {
+        throw ApiError.conflict(
+            'Cannot directly delete an order-linked stock movement (SALE/RETURN). Please refund or delete the order instead.'
+        );
+    }
+
     const connection = await pool.getConnection();
+    let txStarted = false;
     try {
         await connection.beginTransaction();
+        txStarted = true;
+
+        // Global lock hierarchy: ingredients (FOR UPDATE) -> stock_movements (FOR UPDATE)
+        await connection.query(
+            'SELECT id FROM ingredients WHERE id = ? LIMIT 1 FOR UPDATE',
+            [hint.ingredient_id]
+        );
 
         const [movRows] = await connection.query(
-            'SELECT id, ingredient_id, movement_type, quantity_change FROM stock_movements WHERE id = ? LIMIT 1 FOR UPDATE',
+            'SELECT id, ingredient_id, order_id, movement_type, quantity_change FROM stock_movements WHERE id = ? LIMIT 1 FOR UPDATE',
             [id]
         );
         if (movRows.length === 0) {
             await connection.rollback();
+            txStarted = false;
             return false;
         }
 
         const mov = movRows[0];
-        let netQtyChange = Number(mov.quantity_change || 0);
-
-        // If this is a SALE movement that was already reversed by a RETURN movement, include the RETURN movement so we don't double-restore stock
-        const [childReturnRows] = await connection.query(
-            'SELECT id, quantity_change FROM stock_movements WHERE source_movement_id = ? LIMIT 1 FOR UPDATE',
-            [id]
-        );
-        if (childReturnRows.length > 0) {
-            netQtyChange = Number((netQtyChange + Number(childReturnRows[0].quantity_change || 0)).toFixed(4));
-            await connection.query('DELETE FROM stock_movements WHERE id = ?', [childReturnRows[0].id]);
+        if (Number(mov.ingredient_id) !== Number(hint.ingredient_id)) {
+            throw ApiError.conflict('Stock movement ingredient changed concurrently. Please retry.');
+        }
+        if (
+            (mov.order_id !== null && mov.order_id !== undefined) ||
+            mov.movement_type === 'SALE' ||
+            mov.movement_type === 'RETURN'
+        ) {
+            throw ApiError.conflict(
+                'Cannot directly delete an order-linked stock movement (SALE/RETURN). Please refund or delete the order instead.'
+            );
         }
 
-        // Reverse the net stock movement impact on the ingredient's current_stock under row lock
+        const netQtyChange = Number(mov.quantity_change || 0);
         if (netQtyChange !== 0) {
-            await connection.query(
-                'SELECT id FROM ingredients WHERE id = ? LIMIT 1 FOR UPDATE',
-                [mov.ingredient_id]
-            );
             await connection.query(
                 `UPDATE ingredients
                  SET current_stock = GREATEST(0, current_stock - ?)
@@ -342,7 +398,18 @@ const deleteStockMovementById = async (id) => {
         await connection.commit();
         return result.affectedRows > 0;
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteStockMovementById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete stock movement because it is referenced by another stock movement record.'
+            );
+        }
         throw error;
     } finally {
         connection.release();

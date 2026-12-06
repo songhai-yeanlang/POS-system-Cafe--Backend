@@ -711,13 +711,25 @@ describe('Critical Finding #2: /api/settings/clear-data hardening & canonical co
             assert.equal(connMock.mock.callCount(), 0);
         });
 
-        it('clears only the targeted table for subset targets and restores FOREIGN_KEY_CHECKS in finally', async (t) => {
+        it('clears only the targeted table inside a transaction with DELETE FROM and never toggles FOREIGN_KEY_CHECKS', async (t) => {
             const executedSql = [];
+            let began = false;
+            let committed = false;
+            let rollbackCount = 0;
             let released = false;
             t.mock.method(pool, 'getConnection', async () => ({
+                async beginTransaction() {
+                    began = true;
+                },
                 async query(sql) {
                     executedSql.push(sql.trim());
                     return [[]];
+                },
+                async commit() {
+                    committed = true;
+                },
+                async rollback() {
+                    rollbackCount += 1;
                 },
                 release() {
                     released = true;
@@ -727,9 +739,10 @@ describe('Critical Finding #2: /api/settings/clear-data hardening & canonical co
             const result = await settingModel.clearSystemData(['AUDIT_LOGS']);
 
             assert.deepEqual(result.clearedTables, ['audit_logs']);
-            assert.equal(executedSql.includes('TRUNCATE TABLE audit_logs'), true);
-            assert.equal(executedSql.includes('TRUNCATE TABLE orders'), false, 'Subset target must not wipe orders');
-            assert.equal(executedSql.includes('SET FOREIGN_KEY_CHECKS = 1'), true);
+            assert.equal(began, true);
+            assert.equal(committed, true);
+            assert.equal(rollbackCount, 0);
+            assert.deepEqual(executedSql, ['DELETE FROM audit_logs']);
             assert.equal(released, true);
         });
     });

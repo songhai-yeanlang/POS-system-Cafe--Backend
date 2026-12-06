@@ -1095,21 +1095,8 @@ const deleteOrder = async ({ orderId, user, ipAddress }) => {
         throw ApiError.notFound('Order not found');
     }
 
+    // Atomically deletes order, reverses stock/discounts, and syncs all affected closed shifts inside one transaction
     await orderModel.deleteOrderById(orderId);
-
-    const affectedShiftIds = new Set();
-    if (existingOrder.shift_id) {
-        affectedShiftIds.add(Number(existingOrder.shift_id));
-    }
-    if (Array.isArray(existingOrder.payments)) {
-        for (const p of existingOrder.payments) {
-            if (p.shift_id) affectedShiftIds.add(Number(p.shift_id));
-            if (p.refund?.shift_id) affectedShiftIds.add(Number(p.refund.shift_id));
-        }
-    }
-    for (const sId of affectedShiftIds) {
-        await shiftModel.syncClosedShiftExpectedCash(sId);
-    }
 
     try {
         await auditLogsModel.insertAuditLog({

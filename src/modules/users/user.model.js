@@ -1,4 +1,6 @@
 const { connection: pool } = require('../../config/db.config');
+const ApiError = require('../../utils/api-error');
+const { isFkConstraintError } = require('../../utils/db-error.util');
 
 const findUsers = async ({ role, isActive, search, limit, offset }) => {
     let sql = `
@@ -131,61 +133,61 @@ const revokeUserSessions = async (userId) => {
     );
 };
 
-const deleteUserById = async (id, fallbackUserId = null) => {
+const deleteUserById = async (id) => {
     const connection = await pool.getConnection();
+    let txStarted = false;
     try {
         await connection.beginTransaction();
-        await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+        txStarted = true;
 
-        // Preserve historical audit logs by setting user_id to NULL before deleting user
+        // Lock target user and all active OWNER rows in ascending ID order (prevents concurrent mutual-delete deadlock & last-owner TOCTOU)
+        const [lockedRows] = await connection.query(
+            "SELECT id, role, is_active FROM users WHERE id = ? OR (role = 'OWNER' AND is_active = TRUE) ORDER BY id ASC FOR UPDATE",
+            [id]
+        );
+        const targetUser = lockedRows.find((row) => Number(row.id) === Number(id));
+        if (!targetUser) {
+            await connection.rollback();
+            txStarted = false;
+            return 0;
+        }
+
+        if (targetUser.role === 'OWNER' && Boolean(targetUser.is_active)) {
+            const activeOwners = lockedRows.filter((row) => row.role === 'OWNER' && Boolean(row.is_active));
+            if (activeOwners.length <= 1) {
+                throw ApiError.badRequest('Cannot delete the only remaining active OWNER in the system');
+            }
+        }
+
+        const hasTransactions = await checkUserHasTransactions(id, connection);
+        if (hasTransactions) {
+            throw ApiError.conflict(
+                'Cannot delete user because this account has existing transaction history. Please deactivate the user instead.'
+            );
+        }
+
+        // Preserve historical audit logs by setting nullable user_id to NULL before deleting user
         await connection.query('UPDATE audit_logs SET user_id = NULL WHERE user_id = ?', [id]);
-
-        let targetFallbackId = fallbackUserId;
-        if (!targetFallbackId) {
-            const [ownerRows] = await connection.query(
-                "SELECT id FROM users WHERE id != ? AND role = 'OWNER' AND is_active = TRUE ORDER BY id ASC LIMIT 1",
-                [id]
-            );
-            targetFallbackId = ownerRows[0]?.id || null;
-        }
-
-        if (targetFallbackId) {
-            // Auto-close any OPEN shift of the deleted user first so uq_shifts_one_open_per_user is never violated
-            await connection.query(
-                `UPDATE shifts SET
-                    status = 'CLOSED',
-                    closed_at = CURRENT_TIMESTAMP,
-                    expected_cash_usd = opening_cash_usd,
-                    expected_cash_khr = opening_cash_khr,
-                    closing_cash_usd = opening_cash_usd,
-                    closing_cash_khr = opening_cash_khr
-                 WHERE user_id = ? AND status = 'OPEN'`,
-                [id]
-            );
-
-            await connection.query('UPDATE orders SET cashier_id = ? WHERE cashier_id = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE orders SET cancelled_by = ? WHERE cancelled_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE orders SET discount_approved_by = ? WHERE discount_approved_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE discount_codes SET created_by = ? WHERE created_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE shifts SET user_id = ? WHERE user_id = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE expenses SET created_by = ? WHERE created_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE expenses SET voided_by = ? WHERE voided_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE payments SET received_by = ? WHERE received_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE refunds SET approved_by = ? WHERE approved_by = ?', [targetFallbackId, id]);
-            await connection.query('UPDATE stock_movements SET created_by = ? WHERE created_by = ?', [targetFallbackId, id]);
-        }
 
         const [result] = await connection.query('DELETE FROM users WHERE id = ?', [id]);
 
         await connection.commit();
         return result.affectedRows;
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback deleteUserById transaction:', rollbackError.message);
+            }
+        }
+        if (isFkConstraintError(error)) {
+            throw ApiError.conflict(
+                'Cannot delete user because this account has existing transaction history. Please deactivate the user instead.'
+            );
+        }
         throw error;
     } finally {
-        try {
-            await connection.query('SET FOREIGN_KEY_CHECKS = 1');
-        } catch (_) {}
         connection.release();
     }
 };
@@ -197,51 +199,51 @@ const countActiveOwners = async () => {
     return rows[0].total;
 };
 
-const checkUserHasTransactions = async (id) => {
+const checkUserHasTransactions = async (id, connection = pool) => {
     // 1. Check orders (cashier, canceller, discount approver)
-    const [orders] = await pool.query(
+    const [orders] = await connection.query(
         'SELECT id FROM orders WHERE cashier_id = ? OR cancelled_by = ? OR discount_approved_by = ? LIMIT 1',
         [id, id, id]
     );
     if (orders.length > 0) return true;
 
     // 2. Check cashier shifts
-    const [shifts] = await pool.query(
+    const [shifts] = await connection.query(
         'SELECT id FROM shifts WHERE user_id = ? LIMIT 1',
         [id]
     );
     if (shifts.length > 0) return true;
 
     // 3. Check expenses created or voided
-    const [expenses] = await pool.query(
+    const [expenses] = await connection.query(
         'SELECT id FROM expenses WHERE created_by = ? OR voided_by = ? LIMIT 1',
         [id, id]
     );
     if (expenses.length > 0) return true;
 
     // 4. Check discount codes created
-    const [discountCodes] = await pool.query(
+    const [discountCodes] = await connection.query(
         'SELECT id FROM discount_codes WHERE created_by = ? LIMIT 1',
         [id]
     );
     if (discountCodes.length > 0) return true;
 
     // 5. Check payments received
-    const [payments] = await pool.query(
+    const [payments] = await connection.query(
         'SELECT id FROM payments WHERE received_by = ? LIMIT 1',
         [id]
     );
     if (payments.length > 0) return true;
 
     // 6. Check refunds approved
-    const [refunds] = await pool.query(
+    const [refunds] = await connection.query(
         'SELECT id FROM refunds WHERE approved_by = ? LIMIT 1',
         [id]
     );
     if (refunds.length > 0) return true;
 
     // 7. Check stock movements
-    const [stocks] = await pool.query(
+    const [stocks] = await connection.query(
         'SELECT id FROM stock_movements WHERE created_by = ? LIMIT 1',
         [id]
     );
