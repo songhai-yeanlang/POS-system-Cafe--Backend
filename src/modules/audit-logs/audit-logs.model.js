@@ -149,7 +149,7 @@ const deleteAuditLogById = async (id) => {
 };
 
 const clearAllAuditLogs = async () => {
-    await pool.query('TRUNCATE TABLE audit_logs');
+    await pool.query('DELETE FROM audit_logs');
     return true;
 };
 

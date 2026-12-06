@@ -482,24 +482,34 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
 
     // 5. Execute Transaction
     const connection = await pool.getConnection();
-    await connection.beginTransaction();
-
+    let txStarted = false;
     let createdOrderId;
     let receiptNo;
     let queueNo;
     let hasSeqLock = false;
 
     try {
-        // Acquire advisory lock so concurrent orders on the first order of the day never collide on receipt_no or queue_no
+        // Acquire advisory lock BEFORE starting the transaction so concurrent orders never read uncommitted
+        // receipt_no/queue_no values and waiting/timed-out requests never hold an open transaction.
         const [lockRows] = await connection.query("SELECT GET_LOCK('coffee_pos_order_seq', 5) AS acquired");
         hasSeqLock = Number(lockRows[0]?.acquired) === 1;
         if (!hasSeqLock) {
             throw ApiError.conflict('Server is busy processing another order. Please try again.');
         }
 
+        await connection.beginTransaction();
+        txStarted = true;
+
         receiptNo = await orderModel.generateReceiptNo(connection);
         const datePrefix = receiptNo.substring(0, 13); // e.g. "RCP-YYYYMMDD-"
         queueNo = await orderModel.getNextQueueNo(datePrefix, connection);
+
+        // Lock shift FOR SHARE AFTER orders lock (global order: GET_LOCK -> orders -> shifts -> discount_codes)
+        // so closeShift cannot close the shift mid-order creation without risking lock-order inversion deadlocks
+        const lockedShift = await shiftModel.findShiftForShare(shiftId, connection);
+        if (!lockedShift || lockedShift.status !== 'OPEN') {
+            throw ApiError.badRequest('Your shift is no longer open. Please open a new shift to create orders.');
+        }
 
         if (discount.discountCodeId) {
             const incremented = await discountCodeModel.incrementUsedCount(discount.discountCodeId, connection);
@@ -524,11 +534,6 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
             discountReason: discount.discountReason,
             note: orderData.note && orderData.note.trim() ? orderData.note.trim() : null
         }, connection);
-
-        if (hasSeqLock) {
-            await connection.query("SELECT RELEASE_LOCK('coffee_pos_order_seq')");
-            hasSeqLock = false;
-        }
 
         for (const item of preparedItems) {
             const orderItemId = await orderModel.insertOrderItem({
@@ -556,15 +561,29 @@ const createOrder = async ({ user, orderData, ipAddress }) => {
 
         await connection.commit();
     } catch (error) {
-        await connection.rollback();
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback createOrder transaction:', rollbackError.message);
+            }
+        }
         throw error;
     } finally {
+        let releaseLockFailed = false;
         if (hasSeqLock) {
             try {
                 await connection.query("SELECT RELEASE_LOCK('coffee_pos_order_seq')");
-            } catch (_) {}
+            } catch (releaseError) {
+                releaseLockFailed = true;
+                console.error('Failed to release createOrder sequence lock:', releaseError.message);
+            }
         }
-        connection.release();
+        if (releaseLockFailed && typeof connection.destroy === 'function') {
+            connection.destroy();
+        } else {
+            connection.release();
+        }
     }
 
     // 6. Audit Log
@@ -1080,21 +1099,8 @@ const deleteOrder = async ({ orderId, user, ipAddress }) => {
         throw ApiError.notFound('Order not found');
     }
 
+    // Atomically deletes order, reverses stock/discounts, and syncs all affected closed shifts inside one transaction
     await orderModel.deleteOrderById(orderId);
-
-    const affectedShiftIds = new Set();
-    if (existingOrder.shift_id) {
-        affectedShiftIds.add(Number(existingOrder.shift_id));
-    }
-    if (Array.isArray(existingOrder.payments)) {
-        for (const p of existingOrder.payments) {
-            if (p.shift_id) affectedShiftIds.add(Number(p.shift_id));
-            if (p.refund?.shift_id) affectedShiftIds.add(Number(p.refund.shift_id));
-        }
-    }
-    for (const sId of affectedShiftIds) {
-        await shiftModel.syncClosedShiftExpectedCash(sId);
-    }
 
     try {
         await auditLogsModel.insertAuditLog({

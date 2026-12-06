@@ -80,7 +80,6 @@ const connectDB = async () => {
                       ADD KEY idx_orders_discount_code (discount_code_id),
                       ADD CONSTRAINT fk_orders_discount_code
                         FOREIGN KEY (discount_code_id) REFERENCES discount_codes(id)
-                        ON DELETE SET NULL
                 `);
             }
         } catch (schemaErr) {

@@ -74,6 +74,28 @@ const findExpenseById = async (id, connection = pool) => {
     return rows[0] || null;
 };
 
+const findExpenseForUpdate = async (id, connection = pool) => {
+    const [rows] = await connection.query(
+        `SELECT
+            id,
+            shift_id,
+            category,
+            description,
+            payment_method,
+            currency,
+            CAST(amount AS DOUBLE) AS amount,
+            CAST(exchange_rate AS DOUBLE) AS exchange_rate,
+            status,
+            created_by
+         FROM expenses
+         WHERE id = ?
+         LIMIT 1
+         FOR UPDATE`,
+        [id]
+    );
+    return rows[0] || null;
+};
+
 const findAllExpenses = async ({
     shiftId,
     category,
@@ -327,6 +349,7 @@ const deleteExpenseById = async (id, connection = pool) => {
 module.exports = {
     insertExpense,
     findExpenseById,
+    findExpenseForUpdate,
     findAllExpenses,
     countAllExpenses,
     updateExpenseById,
