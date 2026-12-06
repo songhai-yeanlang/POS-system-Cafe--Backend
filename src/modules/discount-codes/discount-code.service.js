@@ -1,6 +1,35 @@
 const discountCodeModel = require('./discount-code.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
 const ApiError = require('../../utils/api-error');
+const {
+    MAX_DECIMAL_12_2_USD,
+    roundUsd,
+    calculatePercentDiscount,
+    calculateNetTotal
+} = require('../../utils/money.util');
+
+const parseUsdAmount = (rawValue, fieldLabel, { allowZero = true } = {}) => {
+    let rounded;
+    try {
+        rounded = roundUsd(rawValue);
+    } catch (err) {
+        if (err instanceof RangeError) {
+            throw ApiError.badRequest(`${fieldLabel} is out of valid range`);
+        }
+        throw ApiError.badRequest(`${fieldLabel} must be a valid non-negative number`);
+    }
+    const num = Number(rawValue);
+    if (num < 0) {
+        throw ApiError.badRequest(`${fieldLabel} must be a valid non-negative number`);
+    }
+    if (rounded > MAX_DECIMAL_12_2_USD) {
+        throw ApiError.badRequest(`${fieldLabel} is out of valid range`);
+    }
+    if (!allowZero && rounded <= 0) {
+        throw ApiError.badRequest(`${fieldLabel} must be at least 0.01`);
+    }
+    return { raw: num, rounded };
+};
 
 const normalizeDateValue = (val, { endOfDay = false } = {}) => {
     if (val === undefined) return undefined;
@@ -33,8 +62,13 @@ const createDiscountCode = async ({ user, data, ipAddress }) => {
         ? String(data.description).trim()
         : null;
     const discountType = data.discount_type;
-    const discountValue = Number(Number(data.discount_value).toFixed(2));
-    const minOrderAmount = Number(Number(data.min_order_amount || 0).toFixed(2));
+    const { raw: rawDiscountValue, rounded: discountValue } = parseUsdAmount(
+        data.discount_value,
+        'Discount value',
+        { allowZero: false }
+    );
+    const rawMinOrder = data.min_order_amount === undefined ? 0 : data.min_order_amount;
+    const { rounded: minOrderAmount } = parseUsdAmount(rawMinOrder, 'Minimum order amount');
     const maxUses = data.max_uses !== undefined && data.max_uses !== null && data.max_uses !== ''
         ? Number(data.max_uses)
         : null;
@@ -42,7 +76,7 @@ const createDiscountCode = async ({ user, data, ipAddress }) => {
     const expiresAt = normalizeDateValue(data.expires_at, { endOfDay: true }) ?? null;
     const isActive = data.is_active !== undefined ? Boolean(data.is_active) : true;
 
-    if (discountType === 'PERCENT' && discountValue > 100) {
+    if (discountType === 'PERCENT' && rawDiscountValue > 100) {
         throw ApiError.badRequest('Percentage discount value cannot exceed 100%');
     }
 
@@ -168,11 +202,17 @@ const updateDiscountCode = async ({ id, user, updateData, ipAddress }) => {
     }
 
     const nextType = updateData.discount_type !== undefined ? updateData.discount_type : existing.discount_type;
-    const nextValue = updateData.discount_value !== undefined
-        ? Number(Number(updateData.discount_value).toFixed(2))
-        : existing.discount_value;
+    let rawNextValue = existing.discount_value;
+    let nextValue = existing.discount_value;
+    if (updateData.discount_value !== undefined) {
+        const parsed = parseUsdAmount(updateData.discount_value, 'Discount value', { allowZero: false });
+        rawNextValue = parsed.raw;
+        nextValue = parsed.rounded;
+    } else if (nextValue <= 0) {
+        throw ApiError.badRequest('Discount value must be at least 0.01');
+    }
 
-    if (nextType === 'PERCENT' && nextValue > 100) {
+    if (nextType === 'PERCENT' && rawNextValue > 100) {
         throw ApiError.badRequest('Percentage discount value cannot exceed 100%');
     }
 
@@ -184,7 +224,7 @@ const updateDiscountCode = async ({ id, user, updateData, ipAddress }) => {
     }
 
     if (updateData.min_order_amount !== undefined) {
-        fieldsToUpdate.min_order_amount = Number(Number(updateData.min_order_amount).toFixed(2));
+        fieldsToUpdate.min_order_amount = parseUsdAmount(updateData.min_order_amount, 'Minimum order amount').rounded;
     }
 
     if (updateData.max_uses !== undefined) {
@@ -311,7 +351,8 @@ const validateAndPreviewDiscountCode = async ({ code, subtotal, orderId = null }
     let finalTotal = null;
 
     if (subtotal !== undefined && subtotal !== null) {
-        const numericSubtotal = Number(subtotal);
+        const { rounded: numericSubtotal } = parseUsdAmount(subtotal, 'Order subtotal');
+        const normalizedDiscountValue = roundUsd(record.discount_value);
         if (numericSubtotal < record.min_order_amount) {
             throw ApiError.badRequest(
                 `Order subtotal ($${numericSubtotal.toFixed(2)}) does not meet the minimum required amount ($${record.min_order_amount.toFixed(2)}) for code '${record.code}'`
@@ -319,19 +360,17 @@ const validateAndPreviewDiscountCode = async ({ code, subtotal, orderId = null }
         }
 
         if (record.discount_type === 'PERCENT') {
-            calculatedDiscountAmount = Number(
-                (Math.round(((numericSubtotal * record.discount_value) / 100) * 100) / 100).toFixed(2)
-            );
+            calculatedDiscountAmount = calculatePercentDiscount(numericSubtotal, normalizedDiscountValue);
         } else {
-            if (record.discount_value > numericSubtotal) {
+            if (normalizedDiscountValue > numericSubtotal) {
                 throw ApiError.badRequest(
-                    `Fixed discount ($${record.discount_value.toFixed(2)}) for code '${record.code}' cannot exceed order subtotal ($${numericSubtotal.toFixed(2)})`
+                    `Fixed discount ($${normalizedDiscountValue.toFixed(2)}) for code '${record.code}' cannot exceed order subtotal ($${numericSubtotal.toFixed(2)})`
                 );
             }
-            calculatedDiscountAmount = Number(record.discount_value.toFixed(2));
+            calculatedDiscountAmount = normalizedDiscountValue;
         }
 
-        finalTotal = Number(Math.max(0, numericSubtotal - calculatedDiscountAmount).toFixed(2));
+        finalTotal = calculateNetTotal(numericSubtotal, calculatedDiscountAmount);
     }
 
     return {
