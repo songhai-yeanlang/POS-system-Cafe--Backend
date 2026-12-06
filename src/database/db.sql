@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS password_resets (
 ) ENGINE=InnoDB;
 
 -- ==========================================================
---3. SETTINGS
+-- 3. SETTINGS
 -- ==========================================================
 CREATE TABLE IF NOT EXISTS settings (
   id TINYINT UNSIGNED PRIMARY KEY,
@@ -356,8 +356,7 @@ CREATE TABLE IF NOT EXISTS orders (
     FOREIGN KEY (shift_id) REFERENCES shifts(id),
 
   CONSTRAINT fk_orders_discount_code
-    FOREIGN KEY (discount_code_id) REFERENCES discount_codes(id)
-    ON DELETE SET NULL,
+    FOREIGN KEY (discount_code_id) REFERENCES discount_codes(id),
 
   CONSTRAINT fk_orders_discount_owner
     FOREIGN KEY (discount_approved_by) REFERENCES users(id),
@@ -904,6 +903,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 -- ==========================================================
 INSERT INTO settings (id, shop_name, exchange_rate)
 SELECT 1, 'Coffee Shop', 4100.000000
+FROM DUAL
 WHERE NOT EXISTS (
   SELECT 1 FROM settings WHERE id = 1
 );
