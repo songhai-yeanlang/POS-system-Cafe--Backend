@@ -389,7 +389,10 @@ const deleteStockMovement = async ({ id, deleterId, ipAddress }) => {
         );
     }
 
-    await inventoryModel.deleteStockMovementById(id);
+    const deleted = await inventoryModel.deleteStockMovementById(id);
+    if (!deleted) {
+        throw ApiError.notFound('Stock movement not found');
+    }
 
     try {
         await auditLogsModel.insertAuditLog({

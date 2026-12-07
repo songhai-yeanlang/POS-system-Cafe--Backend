@@ -2,6 +2,47 @@ const { connection: pool } = require('../../config/db.config');
 const ApiError = require('../../utils/api-error');
 const { isFkConstraintError } = require('../../utils/db-error.util');
 
+const DECIMAL_4_SCALE = 10000n;
+const MAX_DECIMAL_14_4_SCALED = 99999999999999n; // 9,999,999,999.9999
+
+const parseDecimal4ToScaledBigInt = (value) => {
+    if (value === null || value === undefined || typeof value === 'boolean') {
+        throw new Error('Invalid decimal quantity value');
+    }
+    let raw;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value) || Math.abs(value) > 9999999999.9999) {
+            throw new Error('Invalid or out-of-range decimal quantity value');
+        }
+        raw = Object.is(value, -0) ? '0' : String(value);
+    } else if (typeof value === 'string') {
+        raw = value.trim();
+    } else {
+        throw new Error('Invalid decimal quantity type');
+    }
+
+    const match = /^([+-])?(\d+)(?:\.(\d+))?$/.exec(raw);
+    if (!match) {
+        throw new Error(`Malformed decimal quantity: ${raw}`);
+    }
+    const sign = match[1] === '-' ? -1n : 1n;
+    const whole = BigInt(match[2]);
+    const fracRaw = match[3] || '';
+    if (fracRaw.length > 4 && !/^0+$/.test(fracRaw.slice(4))) {
+        throw new Error(`Decimal quantity exceeds 4 decimal places: ${raw}`);
+    }
+    const frac = BigInt(fracRaw.slice(0, 4).padEnd(4, '0'));
+    return sign * (whole * DECIMAL_4_SCALE + frac);
+};
+
+const formatScaledBigInt4 = (scaled) => {
+    const isNeg = scaled < 0n;
+    const abs = isNeg ? -scaled : scaled;
+    const whole = abs / DECIMAL_4_SCALE;
+    const frac = String(abs % DECIMAL_4_SCALE).padStart(4, '0');
+    return `${isNeg ? '-' : ''}${whole}.${frac}`;
+};
+
 const findAllIngredients = async ({ isActive, search, unit, lowStock, limit, offset } = {}) => {
     let sql = `
         SELECT 
@@ -354,23 +395,27 @@ const deleteStockMovementById = async (id) => {
         txStarted = true;
 
         // Global lock hierarchy: ingredients (FOR UPDATE) -> stock_movements (FOR UPDATE)
-        await connection.query(
-            'SELECT id FROM ingredients WHERE id = ? LIMIT 1 FOR UPDATE',
+        const [ingRows] = await connection.query(
+            'SELECT id, name, unit, CAST(current_stock AS CHAR) AS current_stock FROM ingredients WHERE id = ? LIMIT 1 FOR UPDATE',
             [hint.ingredient_id]
         );
+        if (ingRows.length === 0) {
+            throw ApiError.conflict('Ingredient associated with this stock movement no longer exists.');
+        }
+        const lockedIngredient = ingRows[0];
 
         const [movRows] = await connection.query(
-            'SELECT id, ingredient_id, order_id, movement_type, quantity_change FROM stock_movements WHERE id = ? LIMIT 1 FOR UPDATE',
+            'SELECT id, ingredient_id, order_id, movement_type, CAST(quantity_change AS CHAR) AS quantity_change FROM stock_movements WHERE id = ? LIMIT 1 FOR UPDATE',
             [id]
         );
         if (movRows.length === 0) {
-            await connection.rollback();
             txStarted = false;
+            await connection.rollback();
             return false;
         }
 
         const mov = movRows[0];
-        if (Number(mov.ingredient_id) !== Number(hint.ingredient_id)) {
+        if (String(mov.ingredient_id) !== String(hint.ingredient_id)) {
             throw ApiError.conflict('Stock movement ingredient changed concurrently. Please retry.');
         }
         if (
@@ -383,20 +428,59 @@ const deleteStockMovementById = async (id) => {
             );
         }
 
-        const netQtyChange = Number(mov.quantity_change || 0);
-        if (netQtyChange !== 0) {
-            await connection.query(
-                `UPDATE ingredients
-                 SET current_stock = GREATEST(0, current_stock - ?)
-                 WHERE id = ?`,
-                [netQtyChange, mov.ingredient_id]
+        // Exact DECIMAL(14,4) BigInt arithmetic prevents both IEEE-754 drift and silent GREATEST(0, ...) phantom inventory
+        const currentScaled = parseDecimal4ToScaledBigInt(lockedIngredient.current_stock);
+        const qtyScaled = parseDecimal4ToScaledBigInt(mov.quantity_change);
+        const resultingScaled = currentScaled - qtyScaled;
+
+        if (resultingScaled < 0n) {
+            const ingName = lockedIngredient.name || `#${mov.ingredient_id}`;
+            const ingUnit = lockedIngredient.unit ? ` ${lockedIngredient.unit}` : '';
+            const deltaPrefix = qtyScaled > 0n ? '+' : '';
+            throw ApiError.conflict(
+                `Cannot delete stock movement for '${ingName}' because reversing ${deltaPrefix}${formatScaledBigInt4(qtyScaled)}${ingUnit} from current stock (${formatScaledBigInt4(currentScaled)}${ingUnit}) would result in negative stock (${formatScaledBigInt4(resultingScaled)}${ingUnit}). Record a compensating stock ADJUSTMENT instead.`
+            );
+        }
+        if (resultingScaled > MAX_DECIMAL_14_4_SCALED) {
+            const ingName = lockedIngredient.name || `#${mov.ingredient_id}`;
+            throw ApiError.conflict(
+                `Cannot delete stock movement for '${ingName}' because reversing this movement would exceed maximum stock capacity.`
             );
         }
 
+        if (qtyScaled !== 0n) {
+            const qtyDecimalStr = formatScaledBigInt4(qtyScaled);
+            const [updateResult] = qtyScaled > 0n
+                ? await connection.query(
+                    `UPDATE ingredients
+                     SET current_stock = current_stock - CAST(? AS DECIMAL(14,4))
+                     WHERE id = ? AND current_stock >= CAST(? AS DECIMAL(14,4))`,
+                    [qtyDecimalStr, mov.ingredient_id, qtyDecimalStr]
+                )
+                : await connection.query(
+                    `UPDATE ingredients
+                     SET current_stock = current_stock - CAST(? AS DECIMAL(14,4))
+                     WHERE id = ?`,
+                    [qtyDecimalStr, mov.ingredient_id]
+                );
+
+            if (updateResult.affectedRows !== 1) {
+                const ingName = lockedIngredient.name || `#${mov.ingredient_id}`;
+                const reason = qtyScaled > 0n
+                    ? `Cannot delete stock movement for '${ingName}' because current stock is insufficient to reverse this movement. Record a compensating stock ADJUSTMENT instead.`
+                    : `Cannot delete stock movement for '${ingName}' because the ingredient record could not be updated concurrently. Please retry.`;
+                throw ApiError.conflict(reason);
+            }
+        }
+
         const [result] = await connection.query('DELETE FROM stock_movements WHERE id = ?', [id]);
+        if (result.affectedRows !== 1) {
+            throw ApiError.conflict('Stock movement could not be deleted concurrently. Please retry.');
+        }
 
         await connection.commit();
-        return result.affectedRows > 0;
+        txStarted = false;
+        return true;
     } catch (error) {
         if (txStarted) {
             try {
