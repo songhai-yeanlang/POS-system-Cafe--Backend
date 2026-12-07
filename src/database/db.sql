@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash VARCHAR(255) NOT NULL,
   role ENUM('OWNER', 'STAFF') NOT NULL DEFAULT 'STAFF',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  token_version INT UNSIGNED NOT NULL DEFAULT 1,
   last_login_at DATETIME NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS users (
 
   UNIQUE KEY uq_users_email (email),
   CONSTRAINT chk_users_name CHECK (CHAR_LENGTH(TRIM(name)) > 0),
-  CONSTRAINT chk_users_email CHECK (CHAR_LENGTH(TRIM(email)) > 0)
+  CONSTRAINT chk_users_email CHECK (CHAR_LENGTH(TRIM(email)) > 0),
+  CONSTRAINT chk_users_token_version CHECK (token_version >= 1)
 ) ENGINE=InnoDB;
 
 -- ==========================================================
@@ -37,7 +39,7 @@ CREATE TABLE IF NOT EXISTS password_resets (
   user_id BIGINT UNSIGNED NOT NULL,
   email VARCHAR(255) NOT NULL,
   otp_hash VARCHAR(255) NOT NULL,
-  reset_token VARCHAR(255) NULL,
+  reset_token VARCHAR(255) NULL COMMENT 'SHA-256 hash of the password reset token',
   attempts INT UNSIGNED NOT NULL DEFAULT 0,
   expires_at DATETIME NOT NULL,
   is_used BOOLEAN NOT NULL DEFAULT FALSE,

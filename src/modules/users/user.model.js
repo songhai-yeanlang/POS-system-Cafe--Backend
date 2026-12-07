@@ -1,4 +1,5 @@
 const { connection: pool } = require('../../config/db.config');
+const authModel = require('../auth/auth.model');
 const ApiError = require('../../utils/api-error');
 const { isFkConstraintError } = require('../../utils/db-error.util');
 
@@ -93,7 +94,7 @@ const insertUser = async ({ name, email, passwordHash, role, isActive }) => {
     return result.insertId;
 };
 
-const updateUserById = async (id, updateData) => {
+const updateUserById = async (id, updateData, { revokeSessions = false, invalidateResets = false } = {}) => {
     const fields = [];
     const values = [];
 
@@ -118,19 +119,78 @@ const updateUserById = async (id, updateData) => {
         values.push(updateData.isActive);
     }
 
-    if (fields.length === 0) return 0;
+    const shouldInvalidateResets =
+        invalidateResets ||
+        updateData.passwordHash !== undefined ||
+        updateData.isActive === false ||
+        updateData.email !== undefined;
 
-    values.push(id);
-    const sql = `UPDATE users SET ${fields.join(', ')} WHERE id = ?`;
-    const [result] = await pool.query(sql, values);
-    return result.affectedRows;
+    if (fields.length === 0 && !revokeSessions && !shouldInvalidateResets) return 0;
+
+    if (!revokeSessions && !shouldInvalidateResets) {
+        values.push(id);
+        const sql = `UPDATE users SET ${fields.join(', ')} WHERE id = ?`;
+        const [result] = await pool.query(sql, values);
+        return result.affectedRows;
+    }
+
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Strict lock hierarchy: users (FOR UPDATE) -> password_resets -> refresh_tokens
+        await connection.query(
+            'SELECT id FROM users WHERE id = ? LIMIT 1 FOR UPDATE',
+            [id]
+        );
+
+        if (revokeSessions) {
+            fields.push('token_version = token_version + 1');
+        }
+
+        let affectedRows = 0;
+        if (fields.length > 0) {
+            values.push(id);
+            const sql = `UPDATE users SET ${fields.join(', ')} WHERE id = ?`;
+            const [result] = await connection.query(sql, values);
+            affectedRows = result.affectedRows;
+        }
+
+        if (shouldInvalidateResets) {
+            await connection.query(
+                'UPDATE password_resets SET is_used = TRUE WHERE user_id = ? AND is_used = FALSE',
+                [id]
+            );
+        }
+
+        if (revokeSessions) {
+            await connection.query(
+                'UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL',
+                [id]
+            );
+        }
+
+        await connection.commit();
+        txStarted = false;
+        return affectedRows;
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback updateUserById transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
+    }
 };
 
 const revokeUserSessions = async (userId) => {
-    await pool.query(
-        'UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL',
-        [userId]
-    );
+    await authModel.revokeAllUserSessions(userId);
 };
 
 const deleteUserById = async (id) => {
@@ -172,6 +232,7 @@ const deleteUserById = async (id) => {
         const [result] = await connection.query('DELETE FROM users WHERE id = ?', [id]);
 
         await connection.commit();
+        txStarted = false;
         return result.affectedRows;
     } catch (error) {
         if (txStarted) {

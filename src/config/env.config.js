@@ -36,7 +36,7 @@ module.exports = {
     corsOrigin: parseCorsOrigin(process.env.CORS_ORIGIN),
     jwt: {
         secret: jwtSecret,
-        expiresIn: process.env.JWT_EXPIRES_IN || '1d'
+        expiresIn: (process.env.JWT_EXPIRES_IN && process.env.JWT_EXPIRES_IN.trim()) || '15m'
     },
     db: {
         host: process.env.DB_HOST || 'localhost',

@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { connection: pool } = require('../../config/db.config');
 const authModel = require('./auth.model');
 const auditLogsModel = require('../audit-logs/audit-logs.model');
 const ApiError = require('../../utils/api-error');
@@ -17,16 +18,43 @@ const generateRefreshTokenString = () => {
     return crypto.randomBytes(40).toString('hex');
 };
 
-const generateAccessToken = (user) => {
+const parsePositiveSafeInt = (value) => {
+    if (typeof value === 'number') {
+        return Number.isSafeInteger(value) && value >= 1 ? value : null;
+    }
+    if (typeof value === 'string' && /^\d+$/.test(value)) {
+        const parsed = Number(value);
+        return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+    }
+    return null;
+};
+
+const generateAccessToken = (user, sessionId) => {
+    const userId = parsePositiveSafeInt(user?.id);
+    const tokenVersion = parsePositiveSafeInt(user?.token_version);
+    const parsedSessionId = parsePositiveSafeInt(sessionId);
+    if (!userId) {
+        throw new Error('User ID must be a positive safe integer');
+    }
+    if (!tokenVersion) {
+        throw new Error('User token_version must be a positive safe integer');
+    }
+    if (!parsedSessionId) {
+        throw new Error('Session ID must be a positive safe integer');
+    }
+
     return jwt.sign(
         {
-            id: user.id,
+            id: userId,
             email: user.email,
             role: user.role,
-            name: user.name
+            name: user.name,
+            tv: tokenVersion,
+            sid: parsedSessionId
         },
         env.jwt.secret,
         {
+            algorithm: 'HS256',
             expiresIn: env.jwt.expiresIn
         }
     );
@@ -89,31 +117,86 @@ const loginUser = async ({ email, password, userAgent, ipAddress }) => {
         throw ApiError.unauthorized('Invalid email or password');
     }
 
-    // 4. Update last login timestamp
-    await authModel.updateLastLogin(user.id);
-
-    // 5. Generate access token
-    const token = generateAccessToken(user);
-
-    // 6. Generate and save refresh token
+    // 4. Re-verify active status & password hash under FOR UPDATE lock, update last login,
+    // and insert refresh token atomically so concurrent password reset/deactivation cannot be bypassed.
     const rawRefreshToken = generateRefreshTokenString();
     const tokenHash = hashToken(rawRefreshToken);
 
-    await authModel.saveRefreshToken({
-        userId: user.id,
-        tokenHash,
-        userAgent: userAgent || null,
-        ipAddress: ipAddress || null,
-        expiryDays: REFRESH_TOKEN_EXPIRY_DAYS
-    });
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let lockedUser = null;
+    let sessionId = null;
+    let concurrentAuthRejection = null;
 
-    // 7. Audit log: record successful login
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        lockedUser = await authModel.findUserByIdForUpdate(user.id, connection);
+        if (!lockedUser || lockedUser.password_hash !== user.password_hash) {
+            concurrentAuthRejection = {
+                reason: 'Credentials changed during login',
+                error: ApiError.unauthorized('Invalid email or password')
+            };
+            await connection.rollback();
+            txStarted = false;
+        } else if (!lockedUser.is_active) {
+            concurrentAuthRejection = {
+                reason: 'Account deactivated',
+                error: ApiError.forbidden('Your account has been deactivated')
+            };
+            await connection.rollback();
+            txStarted = false;
+        } else {
+            await authModel.updateLastLogin(lockedUser.id, connection);
+            sessionId = await authModel.saveRefreshToken(
+                {
+                    userId: lockedUser.id,
+                    tokenHash,
+                    userAgent: userAgent || null,
+                    ipAddress: ipAddress || null,
+                    expiryDays: REFRESH_TOKEN_EXPIRY_DAYS
+                },
+                connection
+            );
+            await connection.commit();
+            txStarted = false;
+        }
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback loginUser transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
+    }
+
+    if (concurrentAuthRejection) {
+        await logAudit({
+            userId: user.id,
+            action: 'LOGIN_FAILED',
+            tableName: 'users',
+            recordId: user.id,
+            details: { email, reason: concurrentAuthRejection.reason, userAgent },
+            ipAddress
+        });
+        throw concurrentAuthRejection.error;
+    }
+
+    // 5. Generate access token bound to fresh locked token_version (tv) and refresh session (sid)
+    const token = generateAccessToken(lockedUser, sessionId);
+
+    // 6. Audit log: record successful login
     await logAudit({
-        userId: user.id,
+        userId: lockedUser.id,
         action: 'LOGIN',
         tableName: 'users',
-        recordId: user.id,
-        details: { email: user.email, role: user.role, userAgent },
+        recordId: lockedUser.id,
+        details: { email: lockedUser.email, role: lockedUser.role, userAgent },
         ipAddress
     });
 
@@ -121,38 +204,110 @@ const loginUser = async ({ email, password, userAgent, ipAddress }) => {
         token,
         refreshToken: rawRefreshToken,
         user: {
-            id: user.id,
-            name: user.name,
-            email: user.email,
-            role: user.role
+            id: lockedUser.id,
+            name: lockedUser.name,
+            email: lockedUser.email,
+            role: lockedUser.role
         }
     };
 };
 
 const refreshAccessToken = async ({ refreshToken, userAgent, ipAddress }) => {
-    if (!refreshToken) {
+    if (!refreshToken || typeof refreshToken !== 'string') {
         throw ApiError.unauthorized('Refresh token is required');
     }
 
-    // 1. Hash incoming token and look up in database
+    // 1. Pre-read hint without holding a transaction connection for unknown tokens
     const tokenHash = hashToken(refreshToken);
-    const tokenRecord = await authModel.findRefreshToken(tokenHash);
-
-    if (!tokenRecord) {
+    const tokenHint = await authModel.findRefreshToken(tokenHash);
+    if (!tokenHint) {
         throw ApiError.unauthorized('Invalid refresh token');
     }
 
-    // 2. Token Reuse Detection (OAuth2 RFC 6819 Security Standard):
-    // If a revoked token is presented again, someone might have stolen the token!
-    if (tokenRecord.revoked_at) {
-        // Immediately revoke ALL active sessions for this user
-        await authModel.revokeAllUserRefreshTokens(tokenRecord.user_id);
+    const newRawRefreshToken = generateRefreshTokenString();
+    const newTokenHash = hashToken(newRawRefreshToken);
 
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let reuseAlert = null;
+    let rotatedUser = null;
+    let newSessionId = null;
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Strict lock hierarchy: users (FOR UPDATE) -> refresh_tokens (FOR UPDATE)
+        const user = await authModel.findUserByIdForUpdate(tokenHint.user_id, connection);
+        const tokenRecord = await authModel.findRefreshToken(tokenHash, connection, { forUpdate: true });
+
+        if (!tokenRecord || !user || Number(tokenRecord.user_id) !== Number(user.id)) {
+            throw ApiError.unauthorized('Invalid refresh token');
+        }
+
+        // 2. Token Reuse Detection (OAuth2 RFC 6819 Security Standard):
+        // Under FOR UPDATE lock, a revoked token means replay/theft — revoke ALL sessions & bump token_version atomically.
+        if (tokenRecord.revoked_at) {
+            await authModel.revokeAllUserSessions(user.id, connection);
+            await connection.commit();
+            txStarted = false;
+            reuseAlert = { userId: user.id, recordId: tokenRecord.id };
+        } else {
+            // 3. Verify token has not expired (using DB clock evaluation)
+            const isExpired = tokenRecord.is_expired !== undefined && tokenRecord.is_expired !== null
+                ? Boolean(tokenRecord.is_expired)
+                : new Date(tokenRecord.expires_at) <= new Date();
+            if (isExpired) {
+                throw ApiError.unauthorized('Refresh token has expired');
+            }
+
+            // 4. Verify associated user is active
+            if (!user.is_active) {
+                throw ApiError.forbidden('Your account has been deactivated');
+            }
+
+            // 5. Atomic refresh token rotation (conditional revoke + new session insert)
+            const revoked = await authModel.revokeRefreshToken(tokenRecord.id, connection);
+            if (!revoked) {
+                await authModel.revokeAllUserSessions(user.id, connection);
+                await connection.commit();
+                txStarted = false;
+                reuseAlert = { userId: user.id, recordId: tokenRecord.id };
+            } else {
+                newSessionId = await authModel.saveRefreshToken(
+                    {
+                        userId: user.id,
+                        tokenHash: newTokenHash,
+                        userAgent: userAgent || tokenRecord.user_agent,
+                        ipAddress: ipAddress || tokenRecord.ip_address,
+                        expiryDays: REFRESH_TOKEN_EXPIRY_DAYS
+                    },
+                    connection
+                );
+                await connection.commit();
+                txStarted = false;
+                rotatedUser = user;
+            }
+        }
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback refreshAccessToken transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
+    }
+
+    if (reuseAlert) {
         await logAudit({
-            userId: tokenRecord.user_id,
+            userId: reuseAlert.userId,
             action: 'SECURITY_ALERT_TOKEN_REUSE',
             tableName: 'refresh_tokens',
-            recordId: tokenRecord.id,
+            recordId: reuseAlert.recordId,
             details: {
                 message: 'Revoked refresh token was reused. All active sessions have been revoked to protect the account.',
                 userAgent
@@ -163,41 +318,8 @@ const refreshAccessToken = async ({ refreshToken, userAgent, ipAddress }) => {
         throw ApiError.unauthorized('Suspicious activity detected: Revoked token was reused. All active sessions have been terminated for security.');
     }
 
-    // 3. Verify token has not expired (using DB clock evaluation)
-    const isExpired = tokenRecord.is_expired !== undefined
-        ? Boolean(tokenRecord.is_expired)
-        : new Date(tokenRecord.expires_at) <= new Date();
-    if (isExpired) {
-        throw ApiError.unauthorized('Refresh token has expired');
-    }
-
-    // 4. Check if associated user exists and is active
-    const user = await authModel.findUserById(tokenRecord.user_id);
-    if (!user) {
-        throw ApiError.unauthorized('User not found');
-    }
-
-    if (!user.is_active) {
-        throw ApiError.forbidden('Your account has been deactivated');
-    }
-
-    // 5. Refresh token rotation: Revoke old token
-    await authModel.revokeRefreshToken(tokenRecord.id);
-
-    // 6. Generate new refresh token
-    const newRawRefreshToken = generateRefreshTokenString();
-    const newTokenHash = hashToken(newRawRefreshToken);
-
-    await authModel.saveRefreshToken({
-        userId: user.id,
-        tokenHash: newTokenHash,
-        userAgent: userAgent || tokenRecord.user_agent,
-        ipAddress: ipAddress || tokenRecord.ip_address,
-        expiryDays: REFRESH_TOKEN_EXPIRY_DAYS
-    });
-
-    // 7. Generate new access token
-    const newAccessToken = generateAccessToken(user);
+    // 6. Generate new access token bound to rotated session ID & current token_version
+    const newAccessToken = generateAccessToken(rotatedUser, newSessionId);
 
     return {
         token: newAccessToken,
@@ -243,32 +365,33 @@ const updateProfile = async ({ userId, name, ipAddress }) => {
 };
 
 const logoutUser = async ({ refreshToken, userAgent, ipAddress }) => {
-    if (!refreshToken) {
+    if (!refreshToken || typeof refreshToken !== 'string') {
         throw ApiError.badRequest('Refresh token is required');
     }
 
     const tokenHash = hashToken(refreshToken);
     const tokenRecord = await authModel.findRefreshToken(tokenHash);
 
-    // If token exists and is not yet revoked, revoke it and log audit
+    // Conditionally revoke this session (also invalidates its bound JWT via sid check)
     if (tokenRecord && !tokenRecord.revoked_at) {
-        await authModel.revokeRefreshToken(tokenRecord.id);
-
-        await logAudit({
-            userId: tokenRecord.user_id,
-            action: 'LOGOUT',
-            tableName: 'refresh_tokens',
-            recordId: tokenRecord.id,
-            details: { userAgent },
-            ipAddress
-        });
+        const revoked = await authModel.revokeRefreshToken(tokenRecord.id);
+        if (revoked) {
+            await logAudit({
+                userId: tokenRecord.user_id,
+                action: 'LOGOUT',
+                tableName: 'refresh_tokens',
+                recordId: tokenRecord.id,
+                details: { userAgent },
+                ipAddress
+            });
+        }
     }
 
     return true;
 };
 
 const logoutAllSessions = async ({ userId, ipAddress }) => {
-    await authModel.revokeAllUserRefreshTokens(userId);
+    await authModel.revokeAllUserSessions(userId);
 
     await logAudit({
         userId,
@@ -283,19 +406,63 @@ const logoutAllSessions = async ({ userId, ipAddress }) => {
 };
 
 const changePassword = async ({ userId, currentPassword, newPassword, ipAddress }) => {
-    // 1. Find user with password hash
-    const user = await authModel.findUserByIdWithPassword(userId);
-    if (!user) {
-        throw ApiError.notFound('User not found');
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let failedPasswordError = null;
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // 1. Lock user row FOR UPDATE so concurrent password/session mutations serialize cleanly
+        const user = await authModel.findUserByIdForUpdate(userId, connection);
+        if (!user) {
+            throw ApiError.notFound('User not found');
+        }
+
+        if (!user.is_active) {
+            throw ApiError.forbidden('Your account has been deactivated');
+        }
+
+        // 2. Verify current password
+        const isCurrentValid = await bcrypt.compare(currentPassword, user.password_hash);
+        if (!isCurrentValid) {
+            await connection.rollback();
+            txStarted = false;
+            failedPasswordError = ApiError.badRequest('Incorrect current password');
+        } else {
+            // 3. Ensure new password is not the same as current password
+            const isSamePassword = await bcrypt.compare(newPassword, user.password_hash);
+            if (isSamePassword) {
+                throw ApiError.badRequest('New password must be different from current password');
+            }
+
+            // 4. Hash new password
+            const salt = await bcrypt.genSalt(10);
+            const newPasswordHash = await bcrypt.hash(newPassword, salt);
+
+            // 5. Atomically update password + bump token_version, invalidate pending resets, and revoke all refresh tokens
+            await authModel.updatePassword(userId, newPasswordHash, connection, { bumpTokenVersion: true });
+            await authModel.invalidatePreviousResets(userId, null, connection);
+            await authModel.revokeAllUserRefreshTokens(userId, connection);
+
+            await connection.commit();
+            txStarted = false;
+        }
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback changePassword transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
-    if (!user.is_active) {
-        throw ApiError.forbidden('Your account has been deactivated');
-    }
-
-    // 2. Verify current password
-    const isCurrentValid = await bcrypt.compare(currentPassword, user.password_hash);
-    if (!isCurrentValid) {
+    if (failedPasswordError) {
         await logAudit({
             userId,
             action: 'CHANGE_PASSWORD_FAILED',
@@ -304,26 +471,10 @@ const changePassword = async ({ userId, currentPassword, newPassword, ipAddress 
             details: { reason: 'Incorrect current password' },
             ipAddress
         });
-        throw ApiError.badRequest('Incorrect current password');
+        throw failedPasswordError;
     }
 
-    // 3. Ensure new password is not the same as current password
-    const isSamePassword = await bcrypt.compare(newPassword, user.password_hash);
-    if (isSamePassword) {
-        throw ApiError.badRequest('New password must be different from current password');
-    }
-
-    // 4. Hash new password
-    const salt = await bcrypt.genSalt(10);
-    const newPasswordHash = await bcrypt.hash(newPassword, salt);
-
-    // 5. Update password in database
-    await authModel.updatePassword(userId, newPasswordHash);
-
-    // 6. Security: Revoke all existing refresh tokens
-    await authModel.revokeAllUserRefreshTokens(userId);
-
-    // 7. Audit log: record password change
+    // 6. Audit log: record password change
     await logAudit({
         userId,
         action: 'CHANGE_PASSWORD',
@@ -419,91 +570,168 @@ const forgotPassword = async ({ email, ipAddress }) => {
 };
 
 const verifyOtp = async ({ email, otp, ipAddress }) => {
-    // 1. Find active unverified reset record for this email
-    const reset = await authModel.findActiveResetByEmail(email);
-    if (!reset || reset.reset_token) {
+    // 1. Pre-read active unverified reset without acquiring a tx connection for unknown/expired requests
+    const resetHint = await authModel.findActiveResetByEmail(email);
+    if (!resetHint || resetHint.reset_token) {
         throw ApiError.badRequest('No active password reset request found or OTP has expired. Please request a new OTP.');
     }
 
-    // 2. Brute-force protection: check attempts limit
-    if (reset.attempts >= 5) {
-        throw ApiError.badRequest('Too many incorrect attempts. This OTP is now locked for security. Please request a new OTP.');
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let invalidOtpRemaining = null;
+    let verifiedReset = null;
+    let rawResetToken = null;
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Strict lock hierarchy: users (FOR UPDATE) -> password_resets (FOR UPDATE)
+        const user = await authModel.findUserByIdForUpdate(resetHint.user_id, connection);
+        if (!user || !user.is_active) {
+            throw ApiError.forbidden('Your account has been deactivated');
+        }
+
+        const reset = await authModel.findActiveResetByEmail(email, connection, { forUpdate: true });
+        if (!reset || reset.reset_token || Number(reset.user_id) !== Number(user.id)) {
+            throw ApiError.badRequest('No active password reset request found or OTP has expired. Please request a new OTP.');
+        }
+
+        // 2. Brute-force protection under FOR UPDATE lock (checked BEFORE bcrypt)
+        if (reset.attempts >= 5) {
+            throw ApiError.badRequest('Too many incorrect attempts. This OTP is now locked for security. Please request a new OTP.');
+        }
+
+        // 3. Verify OTP
+        const isMatch = await bcrypt.compare(otp, reset.otp_hash);
+        if (!isMatch) {
+            await authModel.incrementResetAttempts(reset.id, connection);
+            await connection.commit();
+            txStarted = false;
+            invalidOtpRemaining = Math.max(0, 4 - reset.attempts);
+        } else {
+            // 4. Generate secure reset token; store ONLY its SHA-256 hash in DB
+            rawResetToken = crypto.randomBytes(32).toString('hex');
+            const resetTokenHash = hashToken(rawResetToken);
+
+            const tokenSaved = await authModel.saveResetToken(reset.id, resetTokenHash, connection);
+            if (!tokenSaved) {
+                throw ApiError.badRequest('No active password reset request found or OTP has expired. Please request a new OTP.');
+            }
+
+            await connection.commit();
+            txStarted = false;
+            verifiedReset = { id: reset.id, userId: reset.user_id };
+        }
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback verifyOtp transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
-    // 3. Verify OTP
-    const isMatch = await bcrypt.compare(otp, reset.otp_hash);
-    if (!isMatch) {
-        await authModel.incrementResetAttempts(reset.id);
-        const remainingAttempts = Math.max(0, 4 - reset.attempts);
-        throw ApiError.badRequest(`Invalid OTP code. You have ${remainingAttempts} attempts remaining.`);
+    if (invalidOtpRemaining !== null) {
+        throw ApiError.badRequest(`Invalid OTP code. You have ${invalidOtpRemaining} attempts remaining.`);
     }
 
-    // 4. Generate secure reset token
-    const resetToken = crypto.randomBytes(32).toString('hex');
-
-    // 5. Save reset token in database (atomically ensures OTP is only verified once)
-    const tokenSaved = await authModel.saveResetToken(reset.id, resetToken);
-    if (!tokenSaved) {
-        throw ApiError.badRequest('No active password reset request found or OTP has expired. Please request a new OTP.');
-    }
-
-    // 6. Audit log
+    // 5. Audit log (never logs raw or hashed reset token)
     await logAudit({
-        userId: reset.user_id,
+        userId: verifiedReset.userId,
         action: 'VERIFY_OTP_SUCCESS',
         tableName: 'password_resets',
-        recordId: reset.id,
+        recordId: verifiedReset.id,
         details: { email },
         ipAddress
     });
 
     return {
-        resetToken
+        resetToken: rawResetToken
     };
 };
 
 const resetPassword = async ({ resetToken, newPassword, ipAddress }) => {
-    // 1. Find valid reset record by token
-    const reset = await authModel.findResetByToken(resetToken);
-    if (!reset) {
+    if (!resetToken || typeof resetToken !== 'string') {
         throw ApiError.badRequest('Invalid or expired reset token. Please request a new password reset.');
     }
 
-    // 2. Find user with password hash
-    const user = await authModel.findUserByIdWithPassword(reset.user_id);
-    if (!user) {
-        throw ApiError.notFound('User associated with this reset token not found');
+    // 1. Hash incoming resetToken and pre-read without acquiring a tx connection for invalid tokens
+    const resetTokenHash = hashToken(resetToken);
+    const resetHint = await authModel.findResetByToken(resetTokenHash);
+    if (!resetHint) {
+        throw ApiError.badRequest('Invalid or expired reset token. Please request a new password reset.');
     }
 
-    if (!user.is_active) {
-        throw ApiError.forbidden('Your account has been deactivated');
+    const connection = await pool.getConnection();
+    let txStarted = false;
+    let resetUserId = null;
+
+    try {
+        await connection.beginTransaction();
+        txStarted = true;
+
+        // Strict lock hierarchy: users (FOR UPDATE) -> password_resets (FOR UPDATE)
+        const user = await authModel.findUserByIdForUpdate(resetHint.user_id, connection);
+        if (!user) {
+            throw ApiError.notFound('User associated with this reset token not found');
+        }
+
+        if (!user.is_active) {
+            throw ApiError.forbidden('Your account has been deactivated');
+        }
+
+        const reset = await authModel.findResetByToken(resetTokenHash, connection, { forUpdate: true });
+        if (!reset || Number(reset.user_id) !== Number(user.id)) {
+            throw ApiError.badRequest('Invalid or expired reset token. Please request a new password reset.');
+        }
+
+        // 2. Prevent setting the same password
+        const isSamePassword = await bcrypt.compare(newPassword, user.password_hash);
+        if (isSamePassword) {
+            throw ApiError.badRequest('New password must be different from your current password');
+        }
+
+        // 3. Hash new password
+        const salt = await bcrypt.genSalt(10);
+        const newPasswordHash = await bcrypt.hash(newPassword, salt);
+
+        // 4. Atomically consume reset token, invalidate any remaining resets, update password + bump token_version, and revoke all sessions
+        const consumed = await authModel.markResetAsUsed(reset.id, connection);
+        if (!consumed) {
+            throw ApiError.badRequest('Invalid or expired reset token. Please request a new password reset.');
+        }
+
+        await authModel.invalidatePreviousResets(user.id, reset.id, connection);
+        await authModel.updatePassword(user.id, newPasswordHash, connection, { bumpTokenVersion: true });
+        await authModel.revokeAllUserRefreshTokens(user.id, connection);
+
+        await connection.commit();
+        txStarted = false;
+        resetUserId = user.id;
+    } catch (error) {
+        if (txStarted) {
+            try {
+                await connection.rollback();
+            } catch (rollbackError) {
+                console.error('Failed to rollback resetPassword transaction:', rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        connection.release();
     }
 
-    // 3. Prevent setting the same password
-    const isSamePassword = await bcrypt.compare(newPassword, user.password_hash);
-    if (isSamePassword) {
-        throw ApiError.badRequest('New password must be different from your current password');
-    }
-
-    // 4. Hash new password
-    const salt = await bcrypt.genSalt(10);
-    const newPasswordHash = await bcrypt.hash(newPassword, salt);
-
-    // 4. Update password in database
-    await authModel.updatePassword(user.id, newPasswordHash);
-
-    // 5. Mark reset record as used
-    await authModel.markResetAsUsed(reset.id);
-
-    // 6. Security: Revoke all existing sessions for this user across all devices
-    await authModel.revokeAllUserRefreshTokens(user.id);
-
-    // 7. Audit log
+    // 5. Audit log
     await logAudit({
-        userId: user.id,
+        userId: resetUserId,
         action: 'RESET_PASSWORD',
         tableName: 'users',
-        recordId: user.id,
+        recordId: resetUserId,
         details: { message: 'Password reset via OTP successfully' },
         ipAddress
     });

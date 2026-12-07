@@ -910,17 +910,24 @@ describe('Audit Logs PDF Export — Extended QA Edge Cases (TZ, Years, HPP, PDF 
 describe('Audit Logs C2 & PDF Export — Express HTTP Integration & Rate Limiting', () => {
     it('enforces 404 on removed DELETE endpoints, 401/403 RBAC, 200 PDF dispatch (not :id), GET /:id JSON, and 429 exportLimiter', async (t) => {
         const usersById = {
-            1: { id: 1, name: 'Active Owner', email: 'owner@cafe.local', role: 'OWNER', is_active: 1 },
-            2: { id: 2, name: 'Cashier Staff', email: 'staff@cafe.local', role: 'STAFF', is_active: 1 },
-            3: { id: 3, name: 'Inactive Owner', email: 'inactive@cafe.local', role: 'OWNER', is_active: 0 },
-            9999: { id: 9999, name: 'RateLimit Owner', email: 'rl@cafe.local', role: 'OWNER', is_active: 1 }
+            1: { id: 1, name: 'Active Owner', email: 'owner@cafe.local', role: 'OWNER', is_active: 1, token_version: 1, session_id: 101, session_revoked_at: null, session_expired: 0 },
+            2: { id: 2, name: 'Cashier Staff', email: 'staff@cafe.local', role: 'STAFF', is_active: 1, token_version: 1, session_id: 102, session_revoked_at: null, session_expired: 0 },
+            3: { id: 3, name: 'Inactive Owner', email: 'inactive@cafe.local', role: 'OWNER', is_active: 0, token_version: 1, session_id: 103, session_revoked_at: null, session_expired: 0 },
+            9999: { id: 9999, name: 'RateLimit Owner', email: 'rl@cafe.local', role: 'OWNER', is_active: 1, token_version: 1, session_id: 10099, session_revoked_at: null, session_expired: 0 }
         };
         let byIdQueryCalls = 0;
 
         t.mock.method(pool, 'query', async (sql, params) => {
-            if (/FROM users WHERE id = \?/i.test(sql)) {
-                const user = usersById[params[0]];
-                return [user ? [user] : []];
+            if (/FROM users u[\s\S]*WHERE u\.id = \?/i.test(sql)) {
+                const user = usersById[params[1]];
+                if (!user) return [[]];
+                const sessionMatches = Number(user.session_id) === Number(params[0]);
+                return [[{
+                    ...user,
+                    session_id: sessionMatches ? user.session_id : null,
+                    session_revoked_at: sessionMatches ? user.session_revoked_at : null,
+                    session_expired: sessionMatches ? user.session_expired : null
+                }]];
             }
             if (/WHERE al\.id = \?/i.test(sql)) {
                 byIdQueryCalls += 1;
@@ -950,7 +957,7 @@ describe('Audit Logs C2 & PDF Export — Express HTTP Integration & Rate Limitin
         const baseUrl = `http://127.0.0.1:${port}`;
 
         const signToken = (id, expiresIn = '1h') =>
-            jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn });
+            jwt.sign({ id, tv: 1, sid: 100 + id }, process.env.JWT_SECRET, { expiresIn });
 
         try {
             const ownerToken = signToken(1);
