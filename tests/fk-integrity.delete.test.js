@@ -789,8 +789,10 @@ describe('Critical Finding #7: Eliminate SET FOREIGN_KEY_CHECKS = 0 / TRUNCATE T
                 return [hintRows];
             });
             const makeHandler = () => (sql) => {
-                if (/^SELECT id FROM ingredients WHERE id = \? LIMIT 1 FOR UPDATE$/i.test(sql)) return [[{ id: 7 }]];
-                if (/^SELECT id, ingredient_id, order_id, movement_type, quantity_change FROM stock_movements WHERE id = \? LIMIT 1 FOR UPDATE$/i.test(sql)) {
+                if (/^SELECT id, name, unit, CAST\(current_stock AS CHAR\) AS current_stock FROM ingredients WHERE id = \? LIMIT 1 FOR UPDATE$/i.test(sql)) {
+                    return [[{ id: 7, name: 'Coffee Beans', unit: 'G', current_stock: '1000.0000' }]];
+                }
+                if (/^SELECT id, ingredient_id, order_id, movement_type, CAST\(quantity_change AS CHAR\) AS quantity_change FROM stock_movements WHERE id = \? LIMIT 1 FOR UPDATE$/i.test(sql)) {
                     return [lockedMovRows];
                 }
                 if (/^DELETE FROM stock_movements WHERE id = \?$/i.test(sql)) {
@@ -818,9 +820,9 @@ describe('Critical Finding #7: Eliminate SET FOREIGN_KEY_CHECKS = 0 / TRUNCATE T
             assert.equal(await inventoryModel.deleteStockMovementById(32), true);
             assertOrdered(activeConn.executed.map((e) => e.sql), [
                 'BEGIN',
-                /^SELECT id FROM ingredients WHERE id = \? LIMIT 1 FOR UPDATE$/i,
-                /^SELECT id, ingredient_id, order_id, movement_type, quantity_change FROM stock_movements WHERE id = \? LIMIT 1 FOR UPDATE$/i,
-                /UPDATE ingredients SET current_stock = GREATEST\(0, current_stock - \?\) WHERE id = \?/i,
+                /^SELECT id, name, unit, CAST\(current_stock AS CHAR\) AS current_stock FROM ingredients WHERE id = \? LIMIT 1 FOR UPDATE$/i,
+                /^SELECT id, ingredient_id, order_id, movement_type, CAST\(quantity_change AS CHAR\) AS quantity_change FROM stock_movements WHERE id = \? LIMIT 1 FOR UPDATE$/i,
+                /UPDATE ingredients SET current_stock = current_stock - CAST\(\? AS DECIMAL\(14,4\)\) WHERE id = \? AND current_stock >= CAST\(\? AS DECIMAL\(14,4\)\)/i,
                 /^DELETE FROM stock_movements WHERE id = \?$/i,
                 'COMMIT'
             ]);
