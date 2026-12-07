@@ -23,6 +23,7 @@ const reportRoutes = require('./modules/reports/report.route');
 const discountRoutes = require('./modules/discount-codes/discount-code.route');
 const app = express();
 
+app.set('env', env.nodeEnv === 'development' ? 'development' : 'production');
 app.set('trust proxy', env.trustProxy);
 app.use(helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' }
