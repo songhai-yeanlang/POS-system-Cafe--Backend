@@ -27,25 +27,41 @@ const getAuditLogById = async (req, res, next) => {
     }
 };
 
-const deleteAuditLog = async (req, res, next) => {
-    try {
-        await auditLogsService.deleteAuditLog(req.params.id);
-        res.status(200).json({
-            success: true,
-            message: 'Audit log deleted successfully'
-        });
-    } catch (error) {
-        next(error);
+const sanitizeDownloadFilename = (rawName, fallback = 'audit-logs.pdf') => {
+    const cleaned = String(rawName || '')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .replace(/\.{2,}/g, '_')
+        .replace(/^[._-]+/, '');
+    if (!cleaned) {
+        return fallback;
     }
+    return cleaned.toLowerCase().endsWith('.pdf') ? cleaned : `${cleaned}.pdf`;
 };
 
-const clearAuditLogs = async (req, res, next) => {
+const exportAuditLogsPdf = async (req, res, next) => {
     try {
-        await auditLogsService.clearAuditLogs();
-        res.status(200).json({
-            success: true,
-            message: 'All audit logs cleared successfully'
+        const result = await auditLogsService.exportAuditLogsPdf({
+            query: req.query,
+            exportedBy: req.user || null,
+            ipAddress: req.ip || null
         });
+
+        const safeFilename = sanitizeDownloadFilename(result.filename);
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+        res.setHeader('Content-Length', result.buffer.length);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader(
+            'Access-Control-Expose-Headers',
+            'Content-Disposition, X-Audit-Export-Total, X-Audit-Export-Count, X-Audit-Export-Truncated'
+        );
+        res.setHeader('X-Audit-Export-Total', String(result.totalCount));
+        res.setHeader('X-Audit-Export-Count', String(result.exportedCount));
+        res.setHeader('X-Audit-Export-Truncated', String(Boolean(result.truncated)));
+
+        res.status(200).send(result.buffer);
     } catch (error) {
         next(error);
     }
@@ -54,6 +70,5 @@ const clearAuditLogs = async (req, res, next) => {
 module.exports = {
     getAllAuditLogs,
     getAuditLogById,
-    deleteAuditLog,
-    clearAuditLogs
+    exportAuditLogsPdf
 };

@@ -60,6 +60,106 @@ const hasOrderSnapshotChanged = (existingOrder, lockedOrder) => {
 };
 
 /**
+ * Determines whether a non-OWNER order update can reuse an existing OWNER-approved
+ * manual discount without fresh OWNER password approval.
+ * Any change to type, value, reason, manual PERCENT subtotal increase, or effective
+ * discount dollar amount increase requires fresh OWNER approval.
+ */
+const canReuseManualDiscountApproval = ({
+    existingOrder,
+    nextDiscountType,
+    nextDiscountValue,
+    nextDiscountReason,
+    nextSubtotal
+}) => {
+    const existingDiscount = existingOrder.discount;
+    if (!existingDiscount || existingDiscount.code_id || existingDiscount.type === 'NONE') {
+        return false;
+    }
+    if (!existingDiscount.approved_by?.id) {
+        return false;
+    }
+    if (nextDiscountType !== existingDiscount.type) {
+        return false;
+    }
+
+    const existingReason = String(existingDiscount.reason ?? '').trim();
+    const resolvedNextReason = String(nextDiscountReason ?? '').trim();
+    if (resolvedNextReason !== existingReason) {
+        return false;
+    }
+
+    try {
+        const nextValCents = toCents(nextDiscountValue);
+        const existingValCents = toCents(existingDiscount.value);
+        if (nextValCents !== existingValCents || Number(nextDiscountValue) !== Number(existingDiscount.value)) {
+            return false;
+        }
+
+        const existingSubtotalCents = toCents(existingOrder.subtotal);
+        const nextSubtotalCents = toCents(nextSubtotal);
+        if (nextDiscountType === 'PERCENT' && nextSubtotalCents > existingSubtotalCents) {
+            return false;
+        }
+
+        const existingAmountCents = toCents(existingDiscount.amount ?? 0);
+        const normalizedValue = roundUsd(nextDiscountValue);
+        if (normalizedValue <= 0) {
+            return false;
+        }
+
+        let recalculatedAmount;
+        if (nextDiscountType === 'PERCENT') {
+            if (normalizedValue > 100) {
+                return false;
+            }
+            recalculatedAmount = calculatePercentDiscount(nextSubtotal, normalizedValue);
+        } else if (nextDiscountType === 'FIXED') {
+            recalculatedAmount = normalizedValue;
+        } else {
+            return false;
+        }
+
+        return toCents(recalculatedAmount) <= existingAmountCents;
+    } catch {
+        return false;
+    }
+};
+
+const resolveApprovalPassword = (orderData) => {
+    if (orderData.approver_password && String(orderData.approver_password).trim()) {
+        return String(orderData.approver_password);
+    }
+    if (orderData.owner_password && String(orderData.owner_password).trim()) {
+        return String(orderData.owner_password);
+    }
+    return null;
+};
+
+const resolveManualDiscountApprover = ({
+    user,
+    orderData,
+    existingOrder,
+    isDiscountUpdated,
+    canRevalidateManual,
+    hasProvidedPassword
+}) => {
+    if (user.role === 'OWNER') {
+        if (isDiscountUpdated && orderData.discount_approved_by !== undefined) {
+            return orderData.discount_approved_by;
+        }
+        if (canRevalidateManual && existingOrder.discount?.approved_by?.id) {
+            return existingOrder.discount.approved_by.id;
+        }
+        return user.id;
+    }
+    if (!hasProvidedPassword && canRevalidateManual) {
+        return existingOrder.discount?.approved_by?.id ?? null;
+    }
+    return null;
+};
+
+/**
  * Helper to validate all items/addons and calculate subtotal
  */
 const prepareOrderItemsAndSubtotal = async (items = []) => {
@@ -237,7 +337,13 @@ const calculateAndValidateDiscount = async (
     orderData,
     subtotal,
     currentUser = null,
-    { existingCodeId = null, isRevalidatingExisting = false, ipAddress = null, orderId = null } = {}
+    {
+        existingCodeId = null,
+        isRevalidatingExisting = false,
+        allowOwnerApproverFallback = false,
+        ipAddress = null,
+        orderId = null
+    } = {}
 ) => {
     let discountCodeId = null;
     let discountType = orderData.discount_type || 'NONE';
@@ -263,18 +369,17 @@ const calculateAndValidateDiscount = async (
 
     // Case A: Discount applied via Promo Code (discount_code or discount_code_id)
     // NOTE: Must NOT be blocked when discount_type defaulted to 'NONE' in Joi schema!
-    const hasPromoCode =
-        (orderData.discount_code && String(orderData.discount_code).trim()) ||
-        orderData.discount_code_id;
+    const trimmedPromoCode = orderData.discount_code ? String(orderData.discount_code).trim() : '';
+    const hasPromoCode = Boolean(trimmedPromoCode || orderData.discount_code_id);
 
     if (hasPromoCode) {
-        const codeRecord = orderData.discount_code
-            ? await discountCodeModel.findDiscountCodeByCode(String(orderData.discount_code).trim())
+        const codeRecord = trimmedPromoCode
+            ? await discountCodeModel.findDiscountCodeByCode(trimmedPromoCode)
             : await discountCodeModel.findDiscountCodeById(orderData.discount_code_id);
 
         if (!codeRecord) {
             throw ApiError.badRequest(
-                `Discount code '${orderData.discount_code || orderData.discount_code_id}' is invalid or does not exist`
+                `Discount code '${trimmedPromoCode || orderData.discount_code_id}' is invalid or does not exist`
             );
         }
 
@@ -350,17 +455,25 @@ const calculateAndValidateDiscount = async (
 
         // If current user is OWNER, they can auto-approve the discount if not explicitly specified
         let approverId = orderData.discount_approved_by;
-        const providedPassword = orderData.approver_password || orderData.owner_password;
+        const providedPassword = resolveApprovalPassword(orderData);
 
         if (currentUser && currentUser.role === 'OWNER') {
             if (!approverId) {
                 approverId = currentUser.id;
             }
-            const approver = await orderModel.findUserRoleById(approverId);
+            let approver = await orderModel.findUserRoleById(approverId);
+            if (
+                (!approver || approver.role !== 'OWNER' || !approver.is_active) &&
+                allowOwnerApproverFallback &&
+                Number(approverId) !== Number(currentUser.id)
+            ) {
+                approverId = currentUser.id;
+                approver = await orderModel.findUserRoleById(approverId);
+            }
             if (!approver || approver.role !== 'OWNER' || !approver.is_active) {
                 throw ApiError.badRequest('Discount must be approved by an active user with OWNER role');
             }
-        } else if (providedPassword && String(providedPassword).trim()) {
+        } else if (providedPassword) {
             const rateLimitKey = `discount:${currentUser?.id || ipAddress || 'anon'}`;
             checkApprovalRateLimit(rateLimitKey);
 
@@ -745,97 +858,24 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
         orderData.discount_value !== undefined ||
         orderData.discount_code !== undefined ||
         orderData.discount_code_id !== undefined;
+    const hasNewPromoCode = Boolean(
+        (orderData.discount_code && String(orderData.discount_code).trim()) ||
+        orderData.discount_code_id
+    );
+    const hadExistingPromoCode = Boolean(existingOrder.discount?.code_id);
+    const hasExistingDiscount = Boolean(existingOrder.discount && existingOrder.discount.type !== 'NONE');
+    const hasExistingManualDiscount = hasExistingDiscount && !hadExistingPromoCode;
+    const isExplicitlyClearingPromo =
+        hadExistingPromoCode &&
+        isDiscountUpdated &&
+        !hasNewPromoCode &&
+        orderData.discount_type === undefined &&
+        orderData.discount_value === undefined;
+    const isClearingDiscount =
+        (isDiscountUpdated && orderData.discount_type === 'NONE' && !hasNewPromoCode) ||
+        isExplicitlyClearingPromo;
 
-    if (isDiscountUpdated) {
-        const hasNewPromoCode = Boolean(
-            (orderData.discount_code && String(orderData.discount_code).trim()) ||
-            orderData.discount_code_id
-        );
-
-        if (orderData.discount_type === 'NONE' && !hasNewPromoCode) {
-            // Explicitly clearing any existing discount or promo code
-            discount = {
-                discountCodeId: null,
-                discountType: 'NONE',
-                discountValue: 0,
-                discountAmount: 0,
-                discountApprovedBy: null,
-                discountReason: null
-            };
-        } else {
-            const hadExistingPromoCode = Boolean(existingOrder.discount?.code_id);
-            const nextDiscountType = orderData.discount_type !== undefined ? orderData.discount_type : existingOrder.discount.type;
-            const nextDiscountValue = orderData.discount_value !== undefined
-                ? orderData.discount_value
-                : existingOrder.discount.value;
-
-            let isSameDiscountValue = false;
-            if (orderData.discount_value === undefined) {
-                isSameDiscountValue = true;
-            } else {
-                try {
-                    toCents(nextDiscountValue);
-                    isSameDiscountValue = Number(nextDiscountValue) === Number(existingOrder.discount?.value);
-                } catch {
-                    isSameDiscountValue = false;
-                }
-            }
-
-            // An existing manual discount can only be revalidated without fresh approval if:
-            // 1) The existing order was already a manual discount (!hadExistingPromoCode)
-            // 2) The updated order is also a manual discount (!hasNewPromoCode)
-            // 3) Neither discount_type nor discount_value changed
-            const isUnchangedManualDiscount =
-                !hadExistingPromoCode &&
-                !hasNewPromoCode &&
-                existingOrder.discount?.type !== 'NONE' &&
-                nextDiscountType === existingOrder.discount?.type &&
-                isSameDiscountValue;
-
-            // Security: Never allow a non-OWNER to spoof discount_approved_by or escalate a promo code into an unapproved manual discount
-            const resolvedApprovedBy = user.role === 'OWNER'
-                ? (orderData.discount_approved_by !== undefined ? orderData.discount_approved_by : user.id)
-                : (isUnchangedManualDiscount ? existingOrder.discount?.approved_by?.id : null);
-
-            discount = await calculateAndValidateDiscount(
-                {
-                    discount_code: orderData.discount_code,
-                    discount_code_id: orderData.discount_code_id,
-                    discount_type: nextDiscountType,
-                    discount_value: nextDiscountValue,
-                    discount_approved_by: resolvedApprovedBy,
-                    discount_reason: orderData.discount_reason !== undefined ? orderData.discount_reason : existingOrder.discount.reason,
-                    approver_password: orderData.approver_password,
-                    owner_password: orderData.owner_password
-                },
-                subtotal,
-                user,
-                {
-                    existingCodeId: existingOrder.discount?.code_id,
-                    isRevalidatingExisting: isUnchangedManualDiscount,
-                    ipAddress,
-                    orderId
-                }
-            );
-        }
-    } else if (existingOrder.discount && existingOrder.discount.type !== 'NONE') {
-        // Re-validate and re-calculate existing discount against updated subtotal
-        discount = await calculateAndValidateDiscount(
-            {
-                discount_code_id: existingOrder.discount.code_id,
-                discount_type: existingOrder.discount.type,
-                discount_value: existingOrder.discount.value,
-                discount_approved_by: existingOrder.discount.approved_by?.id,
-                discount_reason: existingOrder.discount.reason
-            },
-            subtotal,
-            user,
-            {
-                existingCodeId: existingOrder.discount?.code_id,
-                isRevalidatingExisting: true
-            }
-        );
-    } else {
+    if (isClearingDiscount || (!isDiscountUpdated && !hasExistingDiscount)) {
         discount = {
             discountCodeId: null,
             discountType: 'NONE',
@@ -844,6 +884,111 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
             discountApprovedBy: null,
             discountReason: null
         };
+    } else {
+        let nextDiscountCode;
+        let nextDiscountCodeId;
+        let nextDiscountType;
+        let nextDiscountValue;
+        let nextDiscountReason;
+
+        if (isDiscountUpdated && hasNewPromoCode) {
+            nextDiscountCode = orderData.discount_code;
+            nextDiscountCodeId = orderData.discount_code_id;
+            nextDiscountType = orderData.discount_type;
+            nextDiscountValue = orderData.discount_value;
+            nextDiscountReason = orderData.discount_reason;
+        } else if (!isDiscountUpdated && hadExistingPromoCode) {
+            nextDiscountCode = undefined;
+            nextDiscountCodeId = existingOrder.discount.code_id;
+            nextDiscountType = existingOrder.discount.type;
+            nextDiscountValue = existingOrder.discount.value;
+            nextDiscountReason = orderData.discount_reason !== undefined
+                ? orderData.discount_reason
+                : existingOrder.discount.reason;
+        } else if (isDiscountUpdated) {
+            // Switching to or updating a manual discount (never inherit promo code fields or reinterpret value across type change)
+            if (
+                orderData.discount_type !== undefined &&
+                orderData.discount_type !== 'NONE' &&
+                orderData.discount_value === undefined &&
+                (!hasExistingManualDiscount || orderData.discount_type !== existingOrder.discount.type)
+            ) {
+                throw ApiError.badRequest('Discount value is required when setting or changing discount type');
+            }
+            nextDiscountCode = undefined;
+            nextDiscountCodeId = undefined;
+            nextDiscountType = orderData.discount_type !== undefined
+                ? orderData.discount_type
+                : (hasExistingManualDiscount ? existingOrder.discount.type : undefined);
+            nextDiscountValue = orderData.discount_value !== undefined
+                ? orderData.discount_value
+                : (hasExistingManualDiscount ? existingOrder.discount.value : undefined);
+            nextDiscountReason = orderData.discount_reason !== undefined
+                ? orderData.discount_reason
+                : (hasExistingManualDiscount ? existingOrder.discount.reason : undefined);
+        } else {
+            // Path 2: existing manual discount with discount fields omitted
+            nextDiscountCode = undefined;
+            nextDiscountCodeId = undefined;
+            nextDiscountType = existingOrder.discount.type;
+            nextDiscountValue = existingOrder.discount.value;
+            nextDiscountReason = orderData.discount_reason !== undefined
+                ? orderData.discount_reason
+                : existingOrder.discount.reason;
+        }
+
+        const hasTargetPromoCode = Boolean(
+            (nextDiscountCode && String(nextDiscountCode).trim()) ||
+            nextDiscountCodeId
+        );
+        const hasProvidedPassword = Boolean(resolveApprovalPassword(orderData));
+        const canRevalidateManual =
+            !hasTargetPromoCode &&
+            canReuseManualDiscountApproval({
+                existingOrder,
+                nextDiscountType,
+                nextDiscountValue,
+                nextDiscountReason,
+                nextSubtotal: subtotal
+            });
+
+        // Security: Never allow a non-OWNER to spoof discount_approved_by, escalate a promo code
+        // into an unapproved manual discount, alter an approved reason, or increase subtotal/discount
+        // amount on an existing manual discount without fresh OWNER approval.
+        const resolvedApprovedBy = resolveManualDiscountApprover({
+            user,
+            orderData,
+            existingOrder,
+            isDiscountUpdated,
+            canRevalidateManual,
+            hasProvidedPassword
+        });
+        const allowOwnerApproverFallback =
+            user.role === 'OWNER' &&
+            canRevalidateManual &&
+            !(isDiscountUpdated && orderData.discount_approved_by !== undefined);
+
+        discount = await calculateAndValidateDiscount(
+            {
+                discount_code: nextDiscountCode,
+                discount_code_id: nextDiscountCodeId,
+                discount_type: nextDiscountType,
+                discount_value: nextDiscountValue,
+                discount_approved_by: resolvedApprovedBy,
+                discount_reason: nextDiscountReason,
+                approver_password: orderData.approver_password,
+                owner_password: orderData.owner_password
+            },
+            subtotal,
+            user,
+            {
+                existingCodeId: existingOrder.discount?.code_id,
+                isRevalidatingExisting: canRevalidateManual,
+                allowOwnerApproverFallback,
+                ipAddress,
+                orderId
+            }
+        );
     }
 
     const note = orderData.note !== undefined 
@@ -992,7 +1137,10 @@ const updateOrder = async ({ orderId, user, orderData, ipAddress }) => {
                 receipt_no: existingOrder.receipt_no,
                 order_type: orderType,
                 subtotal,
+                discount_type: discount.discountType,
+                discount_value: discount.discountValue,
                 discount_amount: discount.discountAmount,
+                discount_approved_by: discount.discountApprovedBy,
                 total: calculateNetTotal(subtotal, discount.discountAmount),
                 items_updated: Boolean(preparedItems)
             },

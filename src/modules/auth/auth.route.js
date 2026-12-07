@@ -7,7 +7,8 @@ const {
     loginLimiter,
     otpLimiter,
     passwordActionLimiter,
-    refreshTokenLimiter
+    refreshTokenLimiter,
+    logoutLimiter
 } = require('../../middlewares/rate-limiter');
 const { 
     loginSchema, 
@@ -24,7 +25,7 @@ router.post('/login', loginLimiter, validate(loginSchema), authController.login)
 router.post('/refresh-token', refreshTokenLimiter, validate(refreshTokenSchema), authController.refreshToken);
 router.get('/me', authenticate, authController.getMe);
 router.patch('/profile', authenticate, validate(updateProfileSchema), authController.updateProfile);
-router.post('/logout', validate(logoutSchema), authController.logout);
+router.post('/logout', logoutLimiter, validate(logoutSchema), authController.logout);
 router.post('/logout-all', authenticate, authController.logoutAll);
 router.patch('/change-password', authenticate, passwordActionLimiter, validate(changePasswordSchema), authController.changePassword);
 

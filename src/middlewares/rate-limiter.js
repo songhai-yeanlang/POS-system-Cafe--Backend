@@ -1,4 +1,5 @@
 const rateLimit = require('express-rate-limit');
+const { ipKeyGenerator } = rateLimit;
 const ApiError = require('../utils/api-error');
 
 const loginLimiter = rateLimit({
@@ -45,6 +46,29 @@ const refreshTokenLimiter = rateLimit({
     }
 });
 
+const logoutLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    limit: 30, // Max 30 logout requests per IP per 15 minutes
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: 'Too many logout requests from this IP. Please try again after 15 minutes.'
+    }
+});
+
+const exportLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    limit: 20, // Max 20 export requests per OWNER (or IP fallback) per 15 minutes
+    keyGenerator: (req) => (req.user?.id ? `owner:${req.user.id}` : ipKeyGenerator(req.ip || 'unknown')),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: 'Too many export requests from this account. Please try again after 15 minutes.'
+    }
+});
+
 // Brute-force protection for OWNER approval password attempts (discounts & refunds)
 const APPROVAL_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_APPROVAL_FAILURES = 5;
@@ -88,6 +112,8 @@ module.exports = {
     otpLimiter,
     passwordActionLimiter,
     refreshTokenLimiter,
+    logoutLimiter,
+    exportLimiter,
     checkApprovalRateLimit,
     recordApprovalFailure,
     clearApprovalFailures

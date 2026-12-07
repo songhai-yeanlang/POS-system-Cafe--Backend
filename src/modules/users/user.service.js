@@ -125,15 +125,17 @@ const updateUser = async ({ id, updateData, updaterId, ipAddress }) => {
         passwordChanged = true;
     }
 
-    // 6. Update in database
-    await userModel.updateUserById(id, payload);
+    // 6. Update in database (atomically bump token_version / invalidate pending resets / revoke sessions)
+    const roleChanged = updateData.role !== undefined && updateData.role !== existingUser.role;
+    const emailChanged = updateData.email !== undefined && updateData.email !== existingUser.email;
+    const shouldRevokeSessions = updateData.is_active === false || passwordChanged || roleChanged;
+    const shouldInvalidateResets = updateData.is_active === false || passwordChanged || emailChanged;
+    await userModel.updateUserById(id, payload, {
+        revokeSessions: shouldRevokeSessions,
+        invalidateResets: shouldInvalidateResets
+    });
 
-    // 7. Security: If deactivated, password changed, or role changed, revoke active sessions
-    if (updateData.is_active === false || passwordChanged || updateData.role) {
-        await userModel.revokeUserSessions(id);
-    }
-
-    // 8. Audit log
+    // 7. Audit log
     try {
         await auditLogsModel.insertAuditLog({
             userId: updaterId || null,
@@ -151,7 +153,7 @@ const updateUser = async ({ id, updateData, updaterId, ipAddress }) => {
         console.error('Failed to write audit log for updateUser:', err.message);
     }
 
-    // 9. Return sanitized updated user
+    // 8. Return sanitized updated user
     return await userModel.findUserById(id);
 };
 

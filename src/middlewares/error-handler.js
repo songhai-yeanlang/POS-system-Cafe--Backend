@@ -28,6 +28,9 @@ const errorHandler = (err, req, res, next) => {
     } else if (err.name === 'TokenExpiredError') {
         statusCode = 401;
         message = 'Authentication token has expired';
+    } else if (err.name === 'NotBeforeError') {
+        statusCode = 401;
+        message = 'Authentication token is not yet active';
     }
 
     // 4. Handle Multer File Upload Errors

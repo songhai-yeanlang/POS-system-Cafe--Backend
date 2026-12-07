@@ -12,9 +12,27 @@ const pool = mysql.createPool({
     queueLimit: 0
 });
 
+const ensureAuthSecuritySchema = async (connection) => {
+    const [tokenVersionCols] = await connection.query(
+        `SHOW COLUMNS FROM users LIKE 'token_version'`
+    );
+    if (tokenVersionCols.length === 0) {
+        await connection.query(`
+            ALTER TABLE users
+              ADD COLUMN token_version INT UNSIGNED NOT NULL DEFAULT 1 AFTER is_active,
+              ADD CONSTRAINT chk_users_token_version CHECK (token_version >= 1)
+        `);
+        // One-time upgrade hygiene: purge any pre-C3 plaintext reset_token values at rest
+        await connection.query(
+            'UPDATE password_resets SET reset_token = NULL, is_used = TRUE WHERE reset_token IS NOT NULL'
+        );
+    }
+};
+
 const connectDB = async () => {
+    let connection = null;
     try {
-        const connection = await pool.getConnection();
+        connection = await pool.getConnection();
         try {
             await connection.query(`
                 CREATE TABLE IF NOT EXISTS discount_codes (
@@ -85,12 +103,19 @@ const connectDB = async () => {
         } catch (schemaErr) {
             logger.warn(`[WARN] Auto-schema check for discount_codes: ${schemaErr.message}`);
         }
+
+        // Mandatory auth schema check: fail startup if users.token_version cannot be verified/created
+        await ensureAuthSecuritySchema(connection);
+
         logger.info(`[INFO] connect Database [${env.db.name}] is success`);
-        connection.release();
     } catch (error) {
         logger.error('[ERROR] fail connect Database:', error);
         process.exit(1);
+    } finally {
+        if (connection) {
+            connection.release();
+        }
     }
 };
 
-module.exports = { connection: pool, connectDB };
+module.exports = { connection: pool, connectDB, ensureAuthSecuritySchema };
