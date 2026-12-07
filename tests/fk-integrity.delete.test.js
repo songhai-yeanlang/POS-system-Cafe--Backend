@@ -134,14 +134,9 @@ describe('Critical Finding #7: Eliminate SET FOREIGN_KEY_CHECKS = 0 / TRUNCATE T
             assert.deepEqual(violations, [], `Found forbidden FOREIGN_KEY_CHECKS or TRUNCATE TABLE in: ${violations.join(', ')}`);
         });
 
-        it('auditLogsModel.clearAllAuditLogs uses DELETE FROM audit_logs instead of TRUNCATE TABLE', async (t) => {
-            const queries = [];
-            t.mock.method(pool, 'query', async (sql) => {
-                queries.push(String(sql).trim());
-                return [{ affectedRows: 4 }];
-            });
-            assert.equal(await auditLogsModel.clearAllAuditLogs(), true);
-            assert.deepEqual(queries, ['DELETE FROM audit_logs']);
+        it('auditLogsModel exposes no delete/clear methods (append-only; bulk clear is exclusively via settingModel.clearSystemData)', () => {
+            assert.equal(auditLogsModel.clearAllAuditLogs, undefined);
+            assert.equal(auditLogsModel.deleteAuditLogById, undefined);
         });
 
         it('isFkConstraintError matches each FK error code/errno independently and rejects non-FK errors', () => {

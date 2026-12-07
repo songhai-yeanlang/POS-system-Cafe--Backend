@@ -1,7 +1,7 @@
 const { connection: pool } = require('../../config/db.config');
+const { MAX_EXPORT_ROWS } = require('./audit-logs.validation');
 
-const findAuditLogs = async ({ userId, action, tableName, search, startDate, endDate, limit, offset }) => {
-    let sql = `
+const AUDIT_LOG_SELECT_COLUMNS = `
         SELECT 
             al.id,
             al.user_id,
@@ -16,24 +16,26 @@ const findAuditLogs = async ({ userId, action, tableName, search, startDate, end
             al.created_at
         FROM audit_logs al
         LEFT JOIN users u ON al.user_id = u.id
-        WHERE 1=1
-    `;
+`;
+
+const buildAuditLogWhereClause = ({ userId, action, tableName, search, startDate, endDate } = {}) => {
+    let whereSql = ' WHERE 1=1';
     const params = [];
 
     if (userId) {
-        sql += ` AND al.user_id = ?`;
+        whereSql += ' AND al.user_id = ?';
         params.push(userId);
     }
     if (action) {
-        sql += ` AND al.action = ?`;
+        whereSql += ' AND al.action = ?';
         params.push(action);
     }
     if (tableName) {
-        sql += ` AND al.table_name = ?`;
+        whereSql += ' AND al.table_name = ?';
         params.push(tableName);
     }
     if (search) {
-        sql += ` AND (
+        whereSql += ` AND (
             CAST(al.id AS CHAR) LIKE ? OR
             CAST(al.record_id AS CHAR) LIKE ? OR
             u.name LIKE ? OR
@@ -47,15 +49,28 @@ const findAuditLogs = async ({ userId, action, tableName, search, startDate, end
         params.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
     }
     if (startDate) {
-        sql += ` AND al.created_at >= ?`;
+        whereSql += ' AND al.created_at >= ?';
         params.push(startDate);
     }
     if (endDate) {
-        sql += ` AND al.created_at <= ?`;
+        whereSql += ' AND al.created_at <= ?';
         params.push(endDate);
     }
 
-    sql += ` ORDER BY al.created_at DESC LIMIT ? OFFSET ?`;
+    return { whereSql, params };
+};
+
+const findAuditLogs = async ({ userId, action, tableName, search, startDate, endDate, limit, offset }) => {
+    const { whereSql, params } = buildAuditLogWhereClause({
+        userId,
+        action,
+        tableName,
+        search,
+        startDate,
+        endDate
+    });
+
+    const sql = `${AUDIT_LOG_SELECT_COLUMNS}${whereSql} ORDER BY al.created_at DESC LIMIT ? OFFSET ?`;
     params.push(Number(limit), Number(offset));
 
     const [rows] = await pool.query(sql, params);
@@ -63,69 +78,54 @@ const findAuditLogs = async ({ userId, action, tableName, search, startDate, end
 };
 
 const countAuditLogs = async ({ userId, action, tableName, search, startDate, endDate }) => {
-    let sql = `
+    const { whereSql, params } = buildAuditLogWhereClause({
+        userId,
+        action,
+        tableName,
+        search,
+        startDate,
+        endDate
+    });
+
+    const userJoinSql = search ? 'LEFT JOIN users u ON al.user_id = u.id' : '';
+    const sql = `
         SELECT COUNT(*) AS total
         FROM audit_logs al
-        LEFT JOIN users u ON al.user_id = u.id
-        WHERE 1=1
+        ${userJoinSql}
+        ${whereSql}
     `;
-    const params = [];
-
-    if (userId) {
-        sql += ` AND al.user_id = ?`;
-        params.push(userId);
-    }
-    if (action) {
-        sql += ` AND al.action = ?`;
-        params.push(action);
-    }
-    if (tableName) {
-        sql += ` AND al.table_name = ?`;
-        params.push(tableName);
-    }
-    if (search) {
-        sql += ` AND (
-            CAST(al.id AS CHAR) LIKE ? OR
-            CAST(al.record_id AS CHAR) LIKE ? OR
-            u.name LIKE ? OR
-            u.email LIKE ? OR
-            al.action LIKE ? OR
-            al.table_name LIKE ? OR
-            al.ip_address LIKE ? OR
-            CAST(al.details AS CHAR) LIKE ?
-        )`;
-        const likeTerm = `%${search}%`;
-        params.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
-    }
-    if (startDate) {
-        sql += ` AND al.created_at >= ?`;
-        params.push(startDate);
-    }
-    if (endDate) {
-        sql += ` AND al.created_at <= ?`;
-        params.push(endDate);
-    }
 
     const [rows] = await pool.query(sql, params);
     return rows[0].total;
 };
 
+const findAuditLogsForExport = async ({ userId, action, tableName, search, startDate, endDate, limit }) => {
+    const parsedLimit = typeof limit === 'number'
+        ? limit
+        : (typeof limit === 'string' && limit.trim() !== '' ? Number(limit) : NaN);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_EXPORT_ROWS) {
+        throw new Error(`Export limit must be an integer between 1 and ${MAX_EXPORT_ROWS}`);
+    }
+
+    const { whereSql, params } = buildAuditLogWhereClause({
+        userId,
+        action,
+        tableName,
+        search,
+        startDate,
+        endDate
+    });
+
+    const sql = `${AUDIT_LOG_SELECT_COLUMNS}${whereSql} ORDER BY al.created_at DESC, al.id DESC LIMIT ?`;
+    params.push(parsedLimit);
+
+    const [rows] = await pool.query(sql, params);
+    return rows;
+};
+
 const findAuditLogById = async (id) => {
     const sql = `
-        SELECT 
-            al.id,
-            al.user_id,
-            u.name AS user_name,
-            u.email AS user_email,
-            u.role AS user_role,
-            al.action,
-            al.table_name,
-            al.record_id,
-            al.details,
-            al.ip_address,
-            al.created_at
-        FROM audit_logs al
-        LEFT JOIN users u ON al.user_id = u.id
+        ${AUDIT_LOG_SELECT_COLUMNS}
         WHERE al.id = ?
         LIMIT 1
     `;
@@ -143,21 +143,10 @@ const insertAuditLog = async ({ userId = null, action, tableName, recordId = nul
     return result.insertId;
 };
 
-const deleteAuditLogById = async (id) => {
-    const [result] = await pool.query('DELETE FROM audit_logs WHERE id = ?', [id]);
-    return result.affectedRows > 0;
-};
-
-const clearAllAuditLogs = async () => {
-    await pool.query('DELETE FROM audit_logs');
-    return true;
-};
-
 module.exports = {
     findAuditLogs,
     countAuditLogs,
+    findAuditLogsForExport,
     findAuditLogById,
-    insertAuditLog,
-    deleteAuditLogById,
-    clearAllAuditLogs
+    insertAuditLog
 };
