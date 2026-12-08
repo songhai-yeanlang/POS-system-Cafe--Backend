@@ -5,6 +5,8 @@
   "scripts": {
     "start": "node src/app.js",
     "dev": "node --watch src/app.js",
+    "migrate": "node src/database/migrate.js",
+    "migrate:status": "node src/database/migrate.js --status",
     "generate:postman": "node scripts/generate_postman.js",
     "test:recovery": "node scripts/test_recovery.js"
   },

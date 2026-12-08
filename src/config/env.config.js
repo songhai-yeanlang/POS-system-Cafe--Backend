@@ -29,6 +29,16 @@ const parseCorsOrigin = (val) => {
     return origins.length === 1 ? origins[0] : origins;
 };
 
+const parseBoolean = (val, defaultValue = false) => {
+    if (val === undefined || val === null || String(val).trim() === '') {
+        return defaultValue;
+    }
+    const normalized = String(val).trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+    if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+    return defaultValue;
+};
+
 module.exports = {
     port: Number(process.env.PORT) || 3000,
     nodeEnv: (process.env.NODE_ENV && process.env.NODE_ENV.trim().toLowerCase()) || 'production',
@@ -42,7 +52,8 @@ module.exports = {
         host: process.env.DB_HOST || 'localhost',
         user: process.env.DB_USER || 'root',
         password: process.env.DB_PASSWORD || '',
-        name: process.env.DB_NAME || 'coffee_pos'
+        name: process.env.DB_NAME || 'coffee_pos',
+        autoMigrate: parseBoolean(process.env.AUTO_MIGRATE, false)
     },
     mail: {
         host: process.env.SMTP_HOST || 'smtp.gmail.com',

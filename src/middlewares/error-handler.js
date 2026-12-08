@@ -18,6 +18,7 @@ const MYSQL_CLIENT_ERROR_MAP = Object.freeze({
     ER_NO_REFERENCED_ROW: { statusCode: 400, message: 'Invalid reference: Referenced record does not exist' },
     ER_ROW_IS_REFERENCED_2: { statusCode: 400, message: 'Cannot delete or update: Record is currently in use by other data' },
     ER_CHECK_CONSTRAINT_VIOLATED: { statusCode: 400, message: 'Data validation failed: Database constraint violated' },
+    ER_CONSTRAINT_FAILED: { statusCode: 400, message: 'Data validation failed: Database constraint violated' },
     ER_DATA_TOO_LONG: { statusCode: 400, message: 'Input value is too long for one of the fields' }
 });
 
@@ -105,7 +106,7 @@ const errorHandler = (err, req, res, next) => {
     else if (safeCode && Object.prototype.hasOwnProperty.call(MYSQL_CLIENT_ERROR_MAP, safeCode)) {
         ({ statusCode, message } = MYSQL_CLIENT_ERROR_MAP[safeCode]);
         isMappedClientError = true;
-    } else if (safeErr.errno === 3819) {
+    } else if (safeErr.errno === 3819 || safeErr.errno === 4025) {
         ({ statusCode, message } = MYSQL_CLIENT_ERROR_MAP.ER_CHECK_CONSTRAINT_VIOLATED);
         isMappedClientError = true;
     } else if (safeErr.errno === 1406) {
