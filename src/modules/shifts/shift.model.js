@@ -62,7 +62,7 @@ const findShiftForShare = async (id, connection = pool) => {
          FROM shifts
          WHERE id = ?
          LIMIT 1
-         FOR SHARE`,
+         LOCK IN SHARE MODE`,
         [id]
     );
     return rows[0] || null;

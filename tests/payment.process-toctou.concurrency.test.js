@@ -84,7 +84,7 @@ const makeOrderRow = (overrides = {}) => ({
 
 describe('Critical Finding #5: processPayment TOCTOU stale payment amount, shift FOR SHARE lock & pool-safe idempotency', () => {
     describe('shiftModel.findShiftForShare SQL lock contract', () => {
-        it('executes ordered SELECT id, user_id, status FROM shifts WHERE id = ? LIMIT 1 FOR SHARE', async () => {
+        it('executes ordered SELECT id, user_id, status FROM shifts WHERE id = ? LIMIT 1 LOCK IN SHARE MODE', async () => {
             assert.equal(typeof shiftModel.findShiftForShare, 'function');
 
             const queries = [];
@@ -101,7 +101,7 @@ describe('Critical Finding #5: processPayment TOCTOU stale payment amount, shift
             assert.equal(queries.length, 1);
             assert.match(
                 queries[0].sql,
-                /^\s*SELECT\s+([\s\S]+?)\s+FROM\s+shifts\s+WHERE\s+id\s*=\s*\?\s+LIMIT\s+1\s+FOR\s+SHARE\s*$/i
+                /^\s*SELECT\s+([\s\S]+?)\s+FROM\s+shifts\s+WHERE\s+id\s*=\s*\?\s+LIMIT\s+1\s+LOCK\s+IN\s+SHARE\s+MODE\s*$/i
             );
             const projection = queries[0].sql.match(/SELECT\s+([\s\S]+?)\s+FROM\s+shifts/i)[1];
             for (const col of [/\bid\b/, /\buser_id\b/, /\bstatus\b/]) {

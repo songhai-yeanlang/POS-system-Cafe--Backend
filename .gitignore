@@ -16,6 +16,7 @@ uploads/**/*
 
 scripts/*
 !scripts/.gitkeep
+!scripts/deploy.sh
 
 # Postman collections & cache
 .postman/

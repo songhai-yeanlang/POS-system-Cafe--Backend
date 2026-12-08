@@ -1,6 +1,7 @@
 const mysql = require('mysql2/promise');
 const env = require('./env.config');
 const logger = require('../utils/logger.util');
+const { runMigrations } = require('../database/migrate');
 
 const pool = mysql.createPool({
     host: env.db.host,
@@ -107,13 +108,25 @@ const connectDB = async () => {
         // Mandatory auth schema check: fail startup if users.token_version cannot be verified/created
         await ensureAuthSecuritySchema(connection);
 
+        // Optional startup auto-migration (opt-in via AUTO_MIGRATE=true; fail-closed default false)
+        if (env.db.autoMigrate) {
+            const migrationResult = await runMigrations({ connection, log: logger });
+            if (migrationResult.applied.length > 0) {
+                logger.info(`[INFO] Auto-applied ${migrationResult.applied.length} database migration(s)`);
+            }
+        }
+
         logger.info(`[INFO] connect Database [${env.db.name}] is success`);
     } catch (error) {
         logger.error('[ERROR] fail connect Database:', error);
         process.exit(1);
     } finally {
         if (connection) {
-            connection.release();
+            if (connection.__migrationLockReleaseFailed && typeof connection.destroy === 'function') {
+                connection.destroy();
+            } else {
+                connection.release();
+            }
         }
     }
 };
